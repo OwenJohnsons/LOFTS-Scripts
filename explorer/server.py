@@ -18,11 +18,21 @@ import urllib.parse, urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CFG = json.load(open(os.path.join(HERE, 'site.json')))
+SITE_FILE = os.environ.get('LOFTS_SITE') or os.path.join(HERE, 'site.json')   # site.json -> site.<STATION>.json
+CFG = json.load(open(SITE_FILE if os.path.isabs(SITE_FILE) else os.path.join(HERE, SITE_FILE)))
+# Station-specific paths used by the job scripts (inherited through the environment; the scripts fall back
+# to the IE613 values when a key is absent from the site file)
+os.environ['LOFTS_BIND'] = ','.join(CFG.get('disks', ['/datax', '/datax2']))
+for _k, _env in (('presto_container', 'PRESTO_CONTAINER'), ('presto_ld_library_path', 'PRESTO_LIBS')):
+    if CFG.get(_k): os.environ[_env] = CFG[_k]
 ROOT = CFG['lofts_root']
-CACHE = os.path.join(HERE, 'cache')
+# Runtime data (cache, plots, job queue/logs, PRESTO dirs) lives in state_dir, not next to the code, so the code
+# can run straight from a git checkout (LOFTS-Scripts/explorer) and be updated with `git pull`.
+STATE_DIR = CFG.get('state_dir') or f'{ROOT}/explorer'
+os.environ['LOFTS_STATE'] = STATE_DIR
+CACHE = os.path.join(STATE_DIR, 'cache')
 PEERS = os.path.join(CACHE, 'peers')
-MIRROR = os.path.join(HERE, 'plots')        # plots made by plot_missing.py for non-writable scan dirs
+MIRROR = os.path.join(STATE_DIR, 'plots')        # plots made by plot_missing.py for non-writable scan dirs
 SPECTRUM_DIR = f'{ROOT}/LOFTS-Scripts/RFI/spectrum-plots'
 SIMBAD_TAP = ['https://simbad.cds.unistra.fr/simbad/sim-tap/sync',
               'https://simbad.u-strasbg.fr/simbad/sim-tap/sync',
@@ -44,7 +54,7 @@ GROUPS = {
 GROUP_OF = {o: g for g, os_ in GROUPS.items() for o in os_}
 
 
-PRESTO_MIRROR = os.path.join(HERE, 'presto')   # PRESTO work dirs for scans whose own dir is not writable
+PRESTO_MIRROR = os.path.join(STATE_DIR, 'presto')   # PRESTO work dirs for scans whose own dir is not writable
 FIELD_R = CFG.get('field_radius_deg', 3.0)
 BEAM_FWHM = CFG.get('beam_fwhm_deg', 2.59)
 
@@ -247,7 +257,7 @@ def stage_scan(r, lanes, header):
     os.makedirs(bfs, exist_ok=True)
     links = []
     for f in lanes:
-        ln = os.path.join(bfs, f"udp_{st}_{pre}{f['lane']}.blc00.bl.pvt.{iso}.zst")
+        ln = os.path.join(bfs, f"udp_{st}_{pre}{f['lane']}.{CFG.get('udp_host', 'blc00.bl.pvt')}.{iso}.zst")
         if not os.path.lexists(ln): os.symlink(f['path'], ln)
         links.append(ln)
     hdr = os.path.join(bfs, f"{r['night_date'].replace('-', '')}_{hms}_bfs.h")
@@ -732,7 +742,7 @@ def active_jobs():
     return act
 
 
-LOG_ROOTS = [f'{ROOT}/logs/filgen', f'{ROOT}/logs/plots', os.path.join(HERE, 'jobs', 'logs'), f'{ROOT}/bandpass-bug']
+LOG_ROOTS = [f'{ROOT}/logs/filgen', f'{ROOT}/logs/plots', os.path.join(STATE_DIR, 'jobs', 'logs'), f'{ROOT}/bandpass-bug']
 
 
 def _ts(txt):

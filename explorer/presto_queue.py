@@ -12,7 +12,7 @@ Jobs created before kinds existed are PRESTO folds (key 'night|dir').
 import os, re, json, time, glob, threading, datetime, subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-JOBS = os.path.join(HERE, 'jobs')
+JOBS = os.path.join(os.environ.get('LOFTS_STATE') or HERE, 'jobs')   # state_dir from the site file (set by server.py)
 LOGS = os.path.join(JOBS, 'logs')
 QFILE = os.path.join(JOBS, 'queue.json')
 SCRIPT = os.path.join(HERE, 'presto_atnf.sh')

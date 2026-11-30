@@ -23,9 +23,9 @@
 #        pulsars.tsv: PSRJ<TAB>F0_at_epoch<TAB>DM   (one line per pulsar)
 set -u
 src=$1; workdir=$2; nchan=$3; ncpus=$4; psrs=$5; ignore=${6:-}
-C=/datax2/obs/singularity/pulsar-gpu-dsp_latest.simg
-LIBS=/opt/intel/oneapi/compiler/2021.1-beta10/linux/compiler/lib/intel64_lin:/home/soft/presto/lib:/usr/local/lib
-run() { singularity exec --bind /datax,/datax2 --env LD_LIBRARY_PATH=$LIBS "$C" "$@"; }
+C=${PRESTO_CONTAINER:-/datax2/obs/singularity/pulsar-gpu-dsp_latest.simg}   # site.json presto_container
+LIBS=${PRESTO_LIBS:-/opt/intel/oneapi/compiler/2021.1-beta10/linux/compiler/lib/intel64_lin:/home/soft/presto/lib:/usr/local/lib}   # site.json presto_ld_library_path
+run() { singularity exec --bind "${LOFTS_BIND:-/datax,/datax2}" --env LD_LIBRARY_PATH=$LIBS "$C" "$@"; }
 step() { echo "STEP: $*"; }
 ign=(); [[ -n "$ignore" ]] && ign=(-ignorechan "$ignore")
 

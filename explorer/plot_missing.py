@@ -3,7 +3,7 @@
 NOTHING is sent to Slack: slack-bandpass.py is never called.
 
 Method: the plot_0000 / plot_0001 / plot_0002 functions are imported unchanged from
-LOFTS-Scripts/pipeline/plot-bandpass.py and called with station 'IE', exactly as
+LOFTS-Scripts/pipeline/plot-bandpass.py and called with the station code from site.json ('IE'/'SE'), exactly as
 filterbank-gen-lofts.sh does. Differences from running plot-bandpass.py directly (stated explicitly):
   * the product is chosen from the file name pattern X.rawspec.000N[_diced|_bugged].fil, because
     plot-bandpass.py's own check ('0000.fil' in name) rejects _diced/_bugged names;
@@ -19,9 +19,14 @@ Usage: plot_missing.py [--dry-run] [--workers N]
 import os, re, sys, glob, time, argparse, datetime, traceback, importlib.util
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-ROOT = '/datax2/projects/LOFTS'
-MIRROR = f'{ROOT}/explorer/plots'
-LOG = f'{ROOT}/logs/plots/plot_missing_IE613_{datetime.date.today().isoformat()}.tsv'
+import json
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SITE = os.environ.get('LOFTS_SITE') or os.path.join(_HERE, 'site.json')
+CFG = json.load(open(_SITE if os.path.isabs(_SITE) else os.path.join(_HERE, _SITE)))
+ROOT = CFG['lofts_root']
+STATION, CODE = CFG['station'], CFG.get('sheet_station', CFG['station'][:2])
+MIRROR = os.path.join(CFG.get('state_dir') or f'{ROOT}/explorer', 'plots')
+LOG = f'{ROOT}/logs/plots/plot_missing_{STATION}_{datetime.date.today().isoformat()}.tsv'
 PB = f'{ROOT}/LOFTS-Scripts/pipeline/plot-bandpass.py'
 PAT = re.compile(r'^(?P<b>.+\.rawspec\.(?P<p>000[0-2]))(?P<s>|_diced|_bugged)\.fil$')
 
@@ -63,7 +68,7 @@ def run_one(src, p, out):
     os.makedirs(os.path.dirname(out), exist_ok=True)
     t0 = time.time()
     fil = your.Your(src)
-    getattr(pb, f'plot_{p}')(fil, fil.your_header, out, station='IE')
+    getattr(pb, f'plot_{p}')(fil, fil.your_header, out, station=CODE)
     plt.close('all')
     return time.time() - t0
 

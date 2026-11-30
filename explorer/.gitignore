@@ -1,0 +1,10 @@
+# per-machine link to site.<STATION>.json, and runtime data (normally in state_dir, outside the checkout)
+site.json
+cache/
+plots/
+presto/
+jobs/
+*.log
+.watchdog*.lock
+__pycache__/
+deploy_*.tar.gz

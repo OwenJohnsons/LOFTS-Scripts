@@ -30,7 +30,7 @@ else "$(dirname "$py")/fil2h5" "$fil" -o "$PWD/" || { echo "ERROR fil2h5 failed"
 step "bliss_find_hits (-s 10, |drift| <= 4 Hz/s, $ncoarse coarse channels, $device)"
 if [[ -f "$dat" ]]; then echo "Found $dat"
 else
-  singularity exec --nv -B /datax,/datax2 "$sif" bliss_find_hits "$h5" -d "$device" -s 10 -md -4 -MD 4 \
+  singularity exec --nv -B "${LOFTS_BIND:-/datax,/datax2}" "$sif" bliss_find_hits "$h5" -d "$device" -s 10 -md -4 -MD 4 \
       --number-coarse "$ncoarse" --nofilter-zero-drift -o "$dat.tmp" dat || { echo "ERROR bliss_find_hits failed"; exit 4; }
   mv "$dat.tmp" "$dat"
 fi

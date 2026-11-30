@@ -19,7 +19,7 @@ step "transientx_fil"
 if compgen -G "*.cands" > /dev/null; then echo "Found existing .cands"
 else
   echo "transientx_fil $*"
-  singularity exec --bind /datax,/datax2 "$sif" transientx_fil "$@" || { echo "ERROR transientx_fil failed"; exit 2; }
+  singularity exec --bind "${LOFTS_BIND:-/datax,/datax2}" "$sif" transientx_fil "$@" || { echo "ERROR transientx_fil failed"; exit 2; }
 fi
 ncand=$(cat *.cands 2>/dev/null | grep -vc '^#')
 
@@ -34,7 +34,7 @@ elif [[ "$ncand" -gt 0 ]]; then
   mkdir -p top5 && cd top5 || exit 4
   ln -sf "../$input" in.fil
   { grep -h '^#' ../*.cands; grep -hv '^#' ../*.cands | sort -t$'\t' -k6,6gr | head -5 | awk -F'\t' 'BEGIN{OFS="\t"} {i++; $9="top" i ".png"; print}'; } > top5_short.cands
-  singularity exec --bind /datax,/datax2 "$sif" replot_fil -v -t 4 --candfile top5_short.cands -f in.fil || { echo "ERROR replot_fil failed"; exit 5; }
+  singularity exec --bind "${LOFTS_BIND:-/datax,/datax2}" "$sif" replot_fil -v -t 4 --candfile top5_short.cands -f in.fil || { echo "ERROR replot_fil failed"; exit 5; }
   cd ..
 else echo "No candidates: nothing to replot"; fi
 chmod -R o+r . 2>/dev/null || true
