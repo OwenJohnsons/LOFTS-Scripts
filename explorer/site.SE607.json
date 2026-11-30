@@ -1,0 +1,44 @@
+{
+  "station": "SE607",
+  "sheet_station": "SE",
+  "port_prefix": "1607",
+  "lofts_root": "/datax2/projects/LOFTS",
+  "voltage_roots": [
+    "/datax/Projects",
+    "/datax/projects",
+    "/datax/lane0/BF",
+    "/datax/lane1/BF",
+    "/datax/lane2/BF",
+    "/datax/lane3/BF",
+    "/datax2/projects/LOFTS/unprocessed"
+  ],
+  "staging": "/datax2/projects/LOFTS/staging",
+  "bug_tsv_glob": "/datax2/projects/LOFTS/bandpass-bug/bandpass_bug_SE607_0002_*.tsv",
+  "sheet_csv": "/datax2/projects/LOFTS/LOFTS-observations-Progress-Master-Sheet.csv",
+  "blipss_csv_dir": "",
+  "turboseti_root": "",
+  "live_bug_check": false,
+  "rescan_seconds": 600,
+  "disks": [
+    "/datax",
+    "/datax2"
+  ],
+  "peers": [
+    "http://localhost:8765"
+  ],
+  "presto_enabled": false,
+  "presto_ncpus": 8,
+  "derived_dirs": [],
+  "field_radius_deg": 3.0,
+  "beam_fwhm_deg": 2.59,
+  "voltage_enabled": false,
+  "bliss_enabled": false,
+  "bliss_disabled_reason": "BLISS not set up on SE607",
+  "bliss_container": "/usr/local/bin/bliss.sif",
+  "bliss_device": "cuda:0",
+  "barycentre_exe": "/home/obs/linux_64/BaryCentricCorrection/barycentre_seti",
+  "bary_site": "p",
+  "python": "/home/owen/.conda/envs/IATP38/bin/python",
+  "transientx_enabled": false,
+  "transientx_container": "/datax2/projects/LOFTS/software/transientX.sif"
+}

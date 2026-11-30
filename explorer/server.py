@@ -1,0 +1,1073 @@
+#!/usr/bin/env python
+"""LOFTS pointing explorer: a small localhost web app, one instance per station (configured by site.json).
+
+* /api/rows     live per-scan inventory of THIS station (inventory.py), rescanned every cfg['rescan_seconds']
+* /api/jobs     what is running on this machine (extraction, rawspec, dicing, plotting) + disk space
+* /api/site     station name, peers (other stations' explorer URLs, as seen from the viewer's browser)
+* /api/peer-cache  GET/POST: the browser stores the last copy of a peer station's rows here, so a viewer
+                   connected to only one station still sees the other station's last-known state
+* /api/simbad, /api/sky  SIMBAD cone search and CDS hips2fits sky image (server-side, cached)
+* /file         PNG plots under the LOFTS date dirs, the repo RFI spectrum plots, or explorer/plots
+
+Only coordinates are sent to external services. Binds to 127.0.0.1 only; view it through an SSH tunnel.
+Cross-origin requests are accepted only from http://localhost:<port> / http://127.0.0.1:<port> pages.
+Usage: python server.py [--port 8765]
+"""
+import os, re, csv, glob, json, time, shutil, hashlib, argparse, threading, datetime, subprocess
+import urllib.parse, urllib.request
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CFG = json.load(open(os.path.join(HERE, 'site.json')))
+ROOT = CFG['lofts_root']
+CACHE = os.path.join(HERE, 'cache')
+PEERS = os.path.join(CACHE, 'peers')
+MIRROR = os.path.join(HERE, 'plots')        # plots made by plot_missing.py for non-writable scan dirs
+SPECTRUM_DIR = f'{ROOT}/LOFTS-Scripts/RFI/spectrum-plots'
+SIMBAD_TAP = ['https://simbad.cds.unistra.fr/simbad/sim-tap/sync',
+              'https://simbad.u-strasbg.fr/simbad/sim-tap/sync',
+              'https://simbad.harvard.edu/simbad/sim-tap/sync']
+HIPS2FITS = 'https://alasky.cds.unistra.fr/hips-image-services/hips2fits'
+HIPS = {'SDSS9': 'CDS/P/SDSS9/color', 'DSS2': 'CDS/P/DSS2/color'}
+UA = {'User-Agent': 'lofts-explorer/1.0 (python-urllib)'}
+ORIGIN_OK = re.compile(r'^http://(localhost|127\.0\.0\.1):\d{2,5}$')
+PIPELINES = ['bliss', 'spandak', 'blipss', 'transientx', 'presto', 'turboseti']
+os.makedirs(PEERS, exist_ok=True)
+
+GROUPS = {
+    'pulsar': ['Psr'],
+    'radio': ['Rad', 'mR', 'cm', 'mm', 'smm', 'HI', 'rB', 'Mas', 'rG'],
+    'planet': ['Pl', 'Pl?'],
+    'galaxy': ['G', 'GiG', 'GiC', 'GiP', 'BiC', 'AGN', 'QSO', 'Sy1', 'Sy2', 'SyG', 'LIN', 'BLL', 'Bla',
+               'H2G', 'SBG', 'EmG', 'LSB', 'bCG', 'IG', 'PaG', 'GrG', 'CGG', 'ClG', 'SCG', 'HzG'],
+}
+GROUP_OF = {o: g for g, os_ in GROUPS.items() for o in os_}
+
+
+PRESTO_MIRROR = os.path.join(HERE, 'presto')   # PRESTO work dirs for scans whose own dir is not writable
+FIELD_R = CFG.get('field_radius_deg', 3.0)
+BEAM_FWHM = CFG.get('beam_fwhm_deg', 2.59)
+
+
+def allowed_roots():
+    return [os.path.realpath(p) for p in glob.glob(f'{ROOT}/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]')] + \
+           [os.path.realpath(SPECTRUM_DIR), MIRROR, PRESTO_MIRROR]
+
+
+# ---------------- external services ----------------
+def fetch(url, timeout=60):
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
+        return r.read(), r.headers.get('Content-Type', '')
+
+
+def cached(key, ext, producer):
+    fn = os.path.join(CACHE, hashlib.sha1(key.encode()).hexdigest() + ext)
+    if os.path.exists(fn):
+        return open(fn, 'rb').read()
+    data = producer()
+    open(fn + '.tmp', 'wb').write(data); os.replace(fn + '.tmp', fn)
+    return data
+
+
+def simbad(ra, dec, radius, cat, top):
+    """'notable' = one query per group (each capped at top), so rare classes are not crowded out by galaxies."""
+    if cat == 'notable':
+        parts = [json.loads(simbad(ra, dec, radius, g, top)) for g in GROUPS]
+        objs = sorted((o for p in parts for o in p['objects']), key=lambda o: o['dist'])
+        trunc = [g for g, p in zip(GROUPS, parts) if p['truncated']]
+        return json.dumps(dict(source=parts[0]['source'], query='; '.join(p['query'] for p in parts), n=len(objs),
+                               truncated=bool(trunc), truncated_groups=trunc, objects=objs)).encode()
+    where = f"CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra:.6f},{dec:.6f},{radius:.4f}))=1"
+    if cat != 'all':
+        where += ' AND otype IN (' + ','.join(f"'{c}'" for c in GROUPS[cat]) + ')'
+    q = (f"SELECT TOP {int(top)} main_id, ra, dec, otype, "
+         f"DISTANCE(POINT('ICRS',ra,dec),POINT('ICRS',{ra:.6f},{dec:.6f})) AS dist "
+         f"FROM basic WHERE {where} ORDER BY dist")
+    params = urllib.parse.urlencode({'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': q})
+    errors = []
+    for base in SIMBAD_TAP:
+        try:
+            body, ctype = fetch(f'{base}?{params}', timeout=90)
+            if 'csv' not in ctype and not body.startswith(b'main_id'):
+                errors.append(f'{base}: non-CSV reply'); continue
+            rows = list(csv.DictReader(body.decode('utf-8', 'replace').splitlines()))
+            out = [dict(name=r['main_id'], ra=float(r['ra']), dec=float(r['dec']), otype=r['otype'],
+                        dist=float(r['dist']), group=GROUP_OF.get(r['otype'], 'other')) for r in rows if r.get('ra')]
+            return json.dumps(dict(source=base, query=q, n=len(out), truncated=len(out) >= int(top), objects=out)).encode()
+        except Exception as e:
+            errors.append(f'{base}: {type(e).__name__}: {e}')
+    raise RuntimeError('all SIMBAD mirrors failed: ' + ' | '.join(errors))
+
+
+def sky(ra, dec, fov, survey, size):
+    params = urllib.parse.urlencode({'hips': HIPS[survey], 'width': size, 'height': size, 'fov': fov,
+                                     'projection': 'TAN', 'coordsys': 'icrs', 'ra': f'{ra:.6f}',
+                                     'dec': f'{dec:.6f}', 'format': 'jpg', 'stretch': 'linear'})
+    body, ctype = fetch(f'{HIPS2FITS}?{params}', timeout=120)
+    if not ctype.startswith('image/'):
+        raise RuntimeError(f'hips2fits returned {ctype}')
+    return body
+
+
+# ---------------- live inventory ----------------
+import sys, math
+sys.path.insert(0, HERE)
+import inventory   # noqa: E402
+import presto_queue   # noqa: E402
+
+# ---------------- ATNF catalogue (psrqpy) ----------------
+_ATNF = {'df': None, 'version': None, 'error': None}
+_submit_lock = threading.Lock()
+_atnf_lock = threading.Lock()
+
+
+def atnf():
+    with _atnf_lock:
+        if _ATNF['df'] is None:
+            try:
+                import psrqpy
+                q = psrqpy.QueryATNF(params=['PSRJ', 'PSRB', 'RAJD', 'DECJD', 'F0', 'F1', 'F2', 'PEPOCH', 'P0', 'DM', 'W50', 'W10'])
+                _ATNF['df'], _ATNF['version'] = q.pandas, q.get_version
+            except Exception as e:
+                _ATNF['error'] = f'{type(e).__name__}: {e}'
+                raise
+        return _ATNF['df']
+
+
+def _num(v):
+    try:
+        v = float(v); return None if v != v else v
+    except (TypeError, ValueError):
+        return None
+
+
+def atnf_near(ra, dec, radius, mjd=None):
+    df = atnf()
+    d2r = math.pi / 180
+    out = []
+    for r in df.itertuples():
+        pra, pdec = _num(r.RAJD), _num(r.DECJD)
+        if pra is None or pdec is None or abs(pdec - dec) > radius: continue
+        c = math.sin(dec * d2r) * math.sin(pdec * d2r) + math.cos(dec * d2r) * math.cos(pdec * d2r) * math.cos((pra - ra) * d2r)
+        sep = math.degrees(math.acos(max(-1, min(1, c))))
+        if sep > radius: continue
+        f0, f1, f2, pep, p0, dm = (_num(r.F0), _num(r.F1), _num(r.F2), _num(r.PEPOCH), _num(r.P0), _num(r.DM))
+        if f0 is None and p0: f0 = 1 / p0
+        f0e = f0
+        if f0 is not None and mjd is not None and pep is not None:
+            dt = (mjd - pep) * 86400
+            f0e = f0 + (f1 or 0) * dt + 0.5 * (f2 or 0) * dt * dt
+        out.append({'psrj': r.PSRJ, 'psrb': r.PSRB if isinstance(r.PSRB, str) else '', 'ra': pra, 'dec': pdec,
+                    'sep': round(sep, 4), 'p0': (1 / f0) if f0 else p0, 'dm': dm, 'f0': f0e,
+                    'w50_ms': _num(getattr(r, 'W50', None)), 'w10_ms': _num(getattr(r, 'W10', None)),
+                    'in_beam': sep <= BEAM_FWHM / 2, 'foldable': f0e is not None and dm is not None})
+    return sorted(out, key=lambda x: x['sep'])
+
+
+STATION_LOC = {'IE613': (53.0952, -7.9218, 75.0), 'SE607': (57.3990, 11.9300, 20.0)}   # lat, lon (deg), height (m), approximate
+
+
+def topo_f0(f0_bary, ra, dec, mjd):
+    """Topocentric spin frequency seen at the station: f_topo = f_bary * (1 + v/c), v = observer velocity towards the
+    source relative to the solar-system barycentre (astropy radial_velocity_correction, 'barycentric')."""
+    from astropy.coordinates import SkyCoord, EarthLocation
+    from astropy.time import Time
+    import astropy.units as u
+    lat, lon, h = STATION_LOC[CFG['station']]
+    v = SkyCoord(ra * u.deg, dec * u.deg).radial_velocity_correction('barycentric', obstime=Time(mjd, format='mjd', scale='utc'),
+                                                                     location=EarthLocation.from_geodetic(lon * u.deg, lat * u.deg, h * u.m))
+    return f0_bary * (1 + v.to(u.m / u.s).value / 299792458.0), v.to(u.km / u.s).value
+
+
+def mjd_of(utc):
+    return (datetime.datetime.strptime(utc, '%Y-%m-%dT%H:%M:%S') - datetime.datetime(1858, 11, 17)).total_seconds() / 86400
+
+
+def find_row(night, d):
+    p = STATE['payload']
+    if not p: return None
+    return next((r for r in p['rows'] if r['night_date'] == night and r['dir'] == d), None)
+
+
+def presto_spec(r):
+    """Choose the .0001 product and pulsars for a scan; raise ValueError with a reason if it cannot run."""
+    if r['ra_deg'] == '' or not r['utc_start']: raise ValueError('scan has no coordinates or start time')
+    f1 = {f['variant']: f['path'] for f in r['fil_files'] if f['product'] == '0001'}
+    ign = ''
+    if r['bandpass_bug'] == 'BUGGED':
+        if 'diced' in f1: src = f1['diced']
+        elif 'bugged' in f1 or 'original' in f1: src = f1.get('bugged') or f1['original']; ign = 'lanes'
+        else: raise ValueError('no .0001 filterbank')
+    elif 'original' in f1: src = f1['original']
+    elif 'partial' in f1: src = f1['partial']
+    else: raise ValueError('no .0001 filterbank for this scan')
+    nchan = inventory.read_header(src)['nchans']
+    if ign == 'lanes':      # bandpass-bug file without a _diced copy: fold lane 0 only
+        L = 122 * int(round(nchan / 412)); ign = f'{L}:{nchan - 1}'
+    mid = mjd_of(r['utc_start']) + (float(r['fil_tobs_s'] or 0) / 2) / 86400
+    psrs = [p for p in atnf_near(float(r['ra_deg']), float(r['dec_deg']), FIELD_R, mid) if p['foldable']]
+    if not psrs: raise ValueError(f'no ATNF pulsars with F0 and DM within {FIELD_R} deg')
+    for p in psrs:
+        p['f0_bary'] = p['f0']
+        p['f0'], p['v_kms'] = topo_f0(p['f0_bary'], p['ra'], p['dec'], mid)
+    d = f"{ROOT}/{r['night_date']}/{r['dir']}"
+    workdir = d if os.access(d, os.W_OK) else os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'])
+    return dict(key=f"{r['night_date']}|{r['dir']}", station=CFG['station'], night_date=r['night_date'], dir=r['dir'], id=r['id'],
+                src=src, workdir=workdir, nchan=nchan, ignorechan=ign,
+                pulsars=[{'psrj': p['psrj'], 'f0': p['f0'], 'f0_bary': p['f0_bary'], 'v_kms': round(p['v_kms'], 3), 'dm': p['dm'], 'sep': p['sep']} for p in psrs])
+
+
+# ---------------- voltage -> filterbank generation, BLISS ----------------
+PIPE = f'{ROOT}/LOFTS-Scripts/pipeline'
+PARTIAL = f'{ROOT}/partial-lanes/filterbank-gen-partial.sh'
+
+
+def busy_elsewhere(r):
+    """Is this scan already being handled outside the explorer queue (running script, or a run_queue still to reach it)?"""
+    ps = subprocess.run(['ps', '-e', '-o', 'args='], capture_output=True, text=True).stdout
+    if re.search(r'(scan_|/)' + re.escape(r['dir']) + r'\b', ps) and re.search(r'filterbank-gen|lofar_udp_extractor|rawspec', ps):
+        for l in ps.splitlines():
+            if r['dir'] in l and re.search(r'filterbank-gen|lofar_udp_extractor|rawspec', l): return 'a filterbank job for this scan is running now'
+    for a in active_jobs():
+        if a['job'] == 'Processing queue' and re.search(r'remaining: .*\b' + re.escape(r['id']) + r'\b', a['text']):
+            return f"already waiting in {a['target']}"
+    return ''
+
+
+def stage_scan(r, lanes, header):
+    """Symlink tree that filterbank-gen-lofts.sh accepts (same layout used for 0045/0052/0067/0012/0268/0269):
+    staging/sess_sid<night>T<hhmmss>_<ST>/scan_<id>/<ST>_<yyyymmdd>_<hhmmss>_staged_bfs/ with symlinks to the
+    voltages, a COPY of the header (*_bfs.h), and scan_<id>/staging_pointer.log whose line 4 is 'path: <lane-0 link>'
+    (the script's find -type f does not follow symlinks; it falls back to that log line)."""
+    st, pre = CFG['station'], CFG['port_prefix']
+    iso = re.search(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3})', os.path.basename(lanes[0]['path'])).group(1)
+    hms = iso[11:19].replace(':', '')
+    scan = os.path.join(CFG['staging'], f"sess_sid{r['night_date'].replace('-', '')}T{hms}_{st}", f"scan_{r['dir']}")
+    bfs = os.path.join(scan, f"{st}_{r['night_date'].replace('-', '')}_{hms}_staged_bfs")
+    os.makedirs(bfs, exist_ok=True)
+    links = []
+    for f in lanes:
+        ln = os.path.join(bfs, f"udp_{st}_{pre}{f['lane']}.blc00.bl.pvt.{iso}.zst")
+        if not os.path.lexists(ln): os.symlink(f['path'], ln)
+        links.append(ln)
+    hdr = os.path.join(bfs, f"{r['night_date'].replace('-', '')}_{hms}_bfs.h")
+    if not os.path.exists(hdr): shutil.copy2(header, hdr)
+    ptr = os.path.join(scan, 'staging_pointer.log')
+    if not os.path.exists(ptr):
+        open(ptr, 'w').write(f"# staging pointer for filterbank-gen-lofts.sh (created {datetime.datetime.utcnow():%Y-%m-%d} by the LOFTS explorer)\n"
+                             f"# the *_bfs dir holds symlinks to the real voltages; header copied from {header}\n#\npath: {links[0]}\n")
+    return scan
+
+
+def voltage_spec(r):
+    if not CFG.get('voltage_enabled'): raise ValueError(f"filterbank generation is disabled on {CFG['station']}")
+    if r['status'] != 'unprocessed_real_voltages': raise ValueError(f"status is {r['status']}: no unprocessed voltages")
+    if 'in_progress' in r['flags']: raise ValueError('this scan is being processed now')
+    why = busy_elsewhere(r)
+    if why: raise ValueError(why)
+    vf = sorted((f for f in r['voltage_files'] if f['size'] > 13 and not f.get('broken_symlink')), key=lambda f: f['lane'])
+    lanes = {}
+    for f in vf: lanes.setdefault(f['lane'], f)
+    n = 0
+    while n in lanes: n += 1
+    if n == 0: raise ValueError('lane 0 voltages missing: cannot extract (extractor starts at port 0)')
+    if not r.get('voltage_header'): raise ValueError('no voltage header (.h) found: reconstruct the pointing from the schedule first')
+    use = [lanes[i] for i in range(n)]
+    free = shutil.disk_usage(ROOT).free / 1e12
+    spec = dict(kind='voltage', key=presto_queue.make_key('voltage', r['night_date'], r['dir']), station=CFG['station'],
+                night_date=r['night_date'], dir=r['dir'], id=r['id'], workdir=f"{ROOT}/{r['night_date']}/{r['dir']}",
+                detail=f"{n} of 4 lanes · header {r['voltage_header']} · {free:.1f} TB free at submit")
+    code = CFG.get('sheet_station', CFG['station'][:2])
+    if n == 4:
+        scan = stage_scan(r, use, r['voltage_header'])
+        spec.update(cmd=['bash', f'{PIPE}/filterbank-gen-lofts.sh', scan, code], cwd=PIPE,
+                    detail=spec['detail'] + f' · filterbank-gen-lofts.sh on {scan}')
+    else:
+        p0 = use[0]['path']; pre = CFG['port_prefix']
+        pat = re.sub(rf'{pre}0(\.[^/]*$)', rf'{pre}[[port]]\1', p0)
+        if pat == p0 or any(pat.replace('[[port]]', str(i)) != use[i]['path'] for i in range(n)):
+            raise ValueError('lane files are not in one directory with one naming pattern; partial run needs manual setup')
+        spec.update(cmd=['bash', PARTIAL, r['id'], r['night_date'], pat, str(n), r['voltage_header']],
+                    detail=spec['detail'] + f' · filterbank-gen-partial.sh (lanes 0-{n - 1}, outputs *_partial.fil)')
+    return spec
+
+
+def voltage_gate():
+    ps = subprocess.run(['ps', '-e', '-o', 'args='], capture_output=True, text=True).stdout
+    if re.search(r'lofar_udp_extractor |(^|/)rawspec ', ps, re.M): return False, 'another extraction / rawspec is running'
+    for j in active_jobs():
+        if j['job'] == 'Processing queue' and 'remaining: none' not in j['text']:
+            return False, f"{j['target']} still has scans to process ({j['text'].split('remaining: ')[-1]})"
+    need = CFG.get('voltage_min_free_tb', 2.5)
+    free = shutil.disk_usage(ROOT).free / 1e12
+    if free < need: return False, f'only {free:.1f} TB free on {ROOT} (need {need} TB)'
+    return True, ''
+
+
+def bliss_spec(r):
+    if not CFG.get('bliss_enabled'): raise ValueError(CFG.get('bliss_disabled_reason') or f"BLISS is disabled on {CFG['station']}")
+    f0 = {f['variant']: f['path'] for f in r['fil_files'] if f['product'] == '0000'}
+    if r['bandpass_bug'] == 'BUGGED':
+        if 'diced' not in f0: raise ValueError('bandpass-bug scan without a _diced .0000 yet: dice it first')
+        src = f0['diced']
+    elif 'original' in f0: src = f0['original']
+    else: raise ValueError('no .0000 filterbank for this scan')
+    ncoarse = int(round(inventory.read_header(src)['nchans'] / 65536))
+    d = f"{ROOT}/{r['night_date']}/{r['dir']}"
+    workdir = d if os.access(d, os.W_OK) else os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'])
+    cmd = [os.path.join(HERE, 'bliss_job.sh'), src, workdir, CFG.get('bary_site', 'n'), CFG['barycentre_exe'], str(ncoarse),
+           CFG.get('bliss_device', 'cuda:0'), CFG['bliss_container'], CFG.get('python', sys.executable)]
+    return dict(kind='bliss', key=presto_queue.make_key('bliss', r['night_date'], r['dir']), station=CFG['station'],
+                night_date=r['night_date'], dir=r['dir'], id=r['id'], workdir=workdir, src=src, cmd=cmd,
+                detail=f'{os.path.basename(src)} · {ncoarse} coarse channels · |drift| <= 4 Hz/s · SNR >= 10')
+
+
+# ---------------- TransientX ----------------
+import ddplan as ddplan_mod   # noqa: E402
+TX_SIF = CFG.get('transientx_container', f'{ROOT}/software/transientX.sif')
+TX_SUMMARY = f'{ROOT}/LOFTS-Scripts/transientX/transientX-summary.py'
+# defaults = Owen's command: transientx_fil -v -t 64 --iqr -l 10 --dms 56 --ddm 0.01 --overlap 0.1 --ndm 100
+#            --minw 0.003 --maxw 0.05 --thre 7.3 -o ... -f ... -r 16 -k 3   (--dms/--ddm/--ndm replaced by --ddplan)
+TX_DEFAULTS = dict(threads=64, seglen=10.0, overlap=0.1, minw=0.003, maxw=0.05, thre=7.3, radius=16.0, neighbors=3,
+                   iqr=True, verbose=True, dmin=3.0, dmax=600.0, snrloss=0.1)
+TX_LIMITS = dict(threads=(1, 256), seglen=(0.1, 600), overlap=(0, 0.9), minw=(1e-5, 5), maxw=(1e-5, 5), thre=(3, 100),
+                 radius=(0.01, 1000), neighbors=(1, 100), dmin=(0, 5000), dmax=(0.1, 5000), snrloss=(0.01, 0.9))
+
+
+def tx_source(r):
+    f1 = {f['variant']: f['path'] for f in r['fil_files'] if f['product'] == '0001'}
+    if r['bandpass_bug'] == 'BUGGED':
+        if 'diced' in f1: return f1['diced']
+        raise ValueError('bandpass-bug scan without a _diced .0001 yet: dice it first')
+    if 'original' in f1: return f1['original']
+    if 'partial' in f1: return f1['partial']
+    raise ValueError('no .0001 filterbank for this scan')
+
+
+def tx_params(raw):
+    p = dict(TX_DEFAULTS)
+    for k, (lo, hi) in TX_LIMITS.items():
+        if k in raw and raw[k] not in ('', None):
+            v = float(raw[k])
+            if not lo <= v <= hi: raise ValueError(f'{k}={v} outside [{lo}, {hi}]')
+            p[k] = int(v) if k in ('threads', 'neighbors') else v
+    for k in ('iqr', 'verbose'):
+        if k in raw: p[k] = bool(raw[k])
+    if p['minw'] >= p['maxw']: raise ValueError('minimum width must be below maximum width')
+    if p['dmin'] >= p['dmax']: raise ValueError('minimum DM must be below maximum DM')
+    return p
+
+
+def tx_plan(src, p):
+    flow, ftop, df, dt = ddplan_mod.band_from_header(inventory.read_header(src))
+    segs = ddplan_mod.plan(flow, ftop, df, p['dmin'], p['dmax'])
+    return dict(band=[flow, ftop], df=df, dt_ms=dt, segments=segs, trials=sum(s[3] for s in segs),
+                text=ddplan_mod.ddplan_text(segs, p['snrloss'], p['maxw']))
+
+
+def tx_args(src, outdir, base, p):
+    a = (['-v'] if p['verbose'] else []) + ['-t', str(p['threads'])] + (['--iqr'] if p['iqr'] else []) + \
+        ['-l', f"{p['seglen']:g}", '--ddplan', os.path.join(outdir, 'ddplan.txt'), '--overlap', f"{p['overlap']:g}",
+         '--minw', f"{p['minw']:g}", '--maxw', f"{p['maxw']:g}", '--thre', f"{p['thre']:g}",
+         '-o', base, '-f', src, '-r', f"{p['radius']:g}", '-k', str(p['neighbors'])]
+    return a
+
+
+def tx_spec(r, raw):
+    if not CFG.get('transientx_enabled'): raise ValueError(f"TransientX runs are disabled on {CFG['station']}")
+    p = tx_params(raw); src = tx_source(r)
+    h = hashlib.sha1(json.dumps(p, sort_keys=True).encode()).hexdigest()[:8]
+    d = f"{ROOT}/{r['night_date']}/{r['dir']}"
+    work = d if os.access(d, os.W_OK) else os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'])
+    outdir = os.path.join(work, 'transientx', f'run_{h}')
+    os.makedirs(outdir, exist_ok=True)
+    pl = tx_plan(src, p)
+    open(os.path.join(outdir, 'ddplan.txt'), 'w').write(pl['text'])
+    json.dump(dict(p, source=src, ddplan=pl['segments']), open(os.path.join(outdir, 'params.json'), 'w'), indent=1)
+    base = r['id']
+    # transientX-summary.py names its plot from the .cands input-file column (split('.')[0], joined to -i),
+    # so the input is passed as a bare file name: a symlink to the filterbank inside the run directory.
+    link = os.path.join(outdir, os.path.basename(src))
+    if not os.path.lexists(link): os.symlink(src, link)
+    args = tx_args(os.path.basename(src), outdir, base, p)
+    return dict(kind='transientx', key=presto_queue.make_key('transientx', r['night_date'], r['dir']) + '#' + h, station=CFG['station'],
+                night_date=r['night_date'], dir=r['dir'], id=r['id'], workdir=outdir, src=src, params=p, hash=h,
+                cmd=[os.path.join(HERE, 'transientx_job.sh'), outdir, TX_SIF, CFG.get('python', sys.executable), TX_SUMMARY,
+                     f"{p['thre']:g}", '--'] + args,
+                detail=f"{os.path.basename(src)} · DM {p['dmin']:g}-{p['dmax']:g} ({pl['trials']} trials) · width {p['minw']:g}-{p['maxw']:g} s · S/N {p['thre']:g}")
+
+
+def tx_outputs(outdir, n=5):
+    """Summary plot + the n brightest candidates: replot_fil PNGs in top5/ (made by transientx_job.sh), else the
+    candidate PNGs written by transientx_fil itself."""
+    summ = sorted(glob.glob(os.path.join(outdir, '*_transx_t*.png')))
+    t5 = os.path.join(outdir, 'top5', 'top5_short.cands')
+    if os.path.exists(t5):
+        top = []
+        for line in open(t5, errors='replace'):
+            c = line.split()
+            if line.startswith('#') or len(c) < 9: continue
+            png = os.path.join(outdir, 'top5', c[8].replace('.png', '_replot.png'))
+            if os.path.exists(png): top.append({'path': png, 'snr': float(c[5]), 'dm': float(c[3]), 'width': float(c[4])})
+        ncand = sum(1 for cf in glob.glob(os.path.join(outdir, '*.cands')) for l in open(cf, errors='replace') if not l.startswith('#'))
+        if top: return {'summary': summ, 'top': top, 'n_cands': ncand}
+    cands = []
+    for cf in glob.glob(os.path.join(outdir, '*.cands')):
+        for line in open(cf, errors='replace'):
+            if line.startswith('#'): continue
+            c = line.split()
+            if len(c) > 8:
+                try: cands.append((float(c[5]), float(c[3]), float(c[4]), c[8]))
+                except ValueError: pass
+    cands.sort(reverse=True)
+    top = []
+    for snr, dm, w, png in cands:
+        pth = png if os.path.isabs(png) else os.path.join(outdir, os.path.basename(png))
+        if os.path.exists(pth):
+            top.append({'path': pth, 'snr': snr, 'dm': dm, 'width': w})
+        if len(top) == n: break
+    return {'summary': summ, 'top': top, 'n_cands': len(cands)}
+
+
+def run_flags():
+    return {'presto': (bool(CFG.get('presto_enabled')), '' if CFG.get('presto_enabled') else f"PRESTO runs are disabled on {CFG['station']}"),
+            'voltage': (bool(CFG.get('voltage_enabled')), '' if CFG.get('voltage_enabled') else f"filterbank generation is disabled on {CFG['station']}"),
+            'bliss': (bool(CFG.get('bliss_enabled')), '' if CFG.get('bliss_enabled') else (CFG.get('bliss_disabled_reason') or 'BLISS disabled')),
+            'transientx': (bool(CFG.get('transientx_enabled')), '' if CFG.get('transientx_enabled') else f"TransientX runs are disabled on {CFG['station']}")}
+
+
+# ---------------- disk usage breakdown ----------------
+_DU = {}
+
+
+def du_bytes(path, ttl=3600):
+    t, v = _DU.get(path, (0, None))
+    if v is None or time.time() - t > ttl:
+        try:
+            out = subprocess.run(['du', '-sb', path], capture_output=True, text=True, timeout=1800).stdout.split()
+            v = int(out[0]) if out else 0
+        except Exception:
+            v = v or 0
+        _DU[path] = (time.time(), v)
+    return v
+
+
+def disk_usage(rows):
+    devs = {}
+    for dsk in CFG.get('disks', []):
+        try: devs[os.stat(dsk).st_dev] = dsk
+        except OSError: pass
+    dev_cache = {}
+
+    def disk_of(p):
+        d = os.path.dirname(p)
+        if d not in dev_cache:
+            try: dev_cache[d] = devs.get(os.stat(d).st_dev)
+            except OSError: dev_cache[d] = None
+        return dev_cache[d]
+    cats = {dsk: {} for dsk in devs.values()}
+    detail = {dsk: {} for dsk in devs.values()}
+    under_root = 0
+    seen = set()
+
+    def add(dsk, cat, n, sub=None, path=None):
+        nonlocal under_root
+        if dsk is None or n <= 0: return
+        cats[dsk][cat] = cats[dsk].get(cat, 0) + n
+        if sub: detail[dsk].setdefault(cat, {})[sub] = detail[dsk].setdefault(cat, {}).get(sub, 0) + n
+        if path and path.startswith(ROOT + '/'): under_root += n
+    for r in rows:
+        for f in r.get('voltage_files', []):
+            if f['path'] in seen or f['size'] <= 13: continue
+            seen.add(f['path'])
+            add(disk_of(f['path']), 'LOFTS survey voltages' if r['kind'] == 'survey' else 'Other-target voltages', f['size'], path=f['path'])
+        for f in r.get('fil_files', []):
+            if f['path'] in seen: continue
+            seen.add(f['path'])
+            v = f['variant']
+            cat = {'original': 'Filterbanks', 'partial': 'Filterbanks', 'bugged': 'Bugged originals', 'diced': 'Diced (lane 0)'}.get(v, 'Processing intermediates')
+            add(disk_of(f['path']), cat, f['size'], sub={'partial': 'partial-lane'}.get(v, v if cat == 'Processing intermediates' else None), path=f['path'])
+    for d in glob.glob(f'{ROOT}/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/*/'):
+        for e in os.scandir(d):
+            if e.name.endswith(('.raw', '.partial')) and e.is_file(follow_symlinks=False):
+                add(disk_of(e.path), 'Processing intermediates', e.stat(follow_symlinks=False).st_size,
+                    sub='GUPPI .raw' if e.name.endswith('.raw') else 'dicing in progress', path=e.path)
+    root_disk = disk_of(ROOT + '/census')
+    other_root = max(0, du_bytes(ROOT) - under_root)
+    add(root_disk, 'Other LOFTS files', other_root, sub='rest of ' + ROOT)
+    for dd in CFG.get('derived_dirs', []):
+        if os.path.isdir(dd): add(disk_of(dd + '/.'), 'Other LOFTS files', du_bytes(dd), sub=dd)
+    out = []
+    for dsk, c in cats.items():
+        u = shutil.disk_usage(dsk)
+        lofts = sum(c.values())
+        out.append({'disk': dsk, 'total': u.total, 'used': u.used, 'free': u.free,
+                    'categories': c, 'detail': detail[dsk], 'non_lofts': max(0, u.used - lofts)})
+    return out
+
+STATE = {'payload': None, 'error': None, 'scanning': False}
+
+
+def pipeline_index():
+    idx = {'blipss': {}, 'tseti': {}}
+    for f in glob.glob(f"{CFG.get('blipss_csv_dir', '/nonexistent')}/*_cands.csv"):
+        idx['blipss'][os.path.basename(f).split('.')[0]] = f
+    for dd in glob.glob(f"{CFG.get('turboseti_root', '/nonexistent')}/*/*/"):
+        dats = glob.glob(dd + '*.dat')
+        if dats:
+            date, tid = dd.rstrip('/').split('/')[-2:]
+            idx['tseti'][(date, tid)] = dats[0]
+    return idx
+
+
+def pipeline_evidence(r, idx):
+    d, ev = f"{ROOT}/{r['night_date']}/{r['dir']}", {k: '' for k in PIPELINES}
+    files = (glob.glob(d + '/*') + glob.glob(d + '/*/*')) if os.path.isdir(d) else []
+    for f in files:
+        b = os.path.basename(f).lower()
+        if not ev['bliss'] and ('bliss' in b or b.endswith('.hits')): ev['bliss'] = f
+        if not ev['spandak'] and 'spandak' in b: ev['spandak'] = f
+        if not ev['transientx'] and b.endswith('.cands'): ev['transientx'] = f
+        if not ev['presto'] and (b.endswith('rfifind.mask') or b.endswith('.pfd') or '_accel_' in b or b.endswith('.singlepulse')): ev['presto'] = f
+        if not ev['turboseti'] and b.endswith('.dat') and '.bary.' in b: ev['turboseti'] = f
+    for td in (d, os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'])):
+        cands = glob.glob(os.path.join(td, 'transientx', 'run_*', '*.cands'))
+        if cands and not ev['transientx']: ev['transientx'] = cands[0]
+    for bd in (os.path.join(d, 'bliss'), os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'], 'bliss')):
+        dats = glob.glob(bd + '/*.dat')
+        if dats and not ev['bliss']: ev['bliss'] = dats[0]
+    pm = os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'], 'folding')
+    if not ev['presto'] and os.path.isdir(pm):
+        pfds = glob.glob(pm + '/*.pfd')
+        if pfds: ev['presto'] = pfds[0]
+    if r['kind'] == 'survey' and r['id'] in idx['blipss']: ev['blipss'] = idx['blipss'][r['id']]
+    if not ev['turboseti'] and (r['night_date'], r['id']) in idx['tseti']: ev['turboseti'] = idx['tseti'][(r['night_date'], r['id'])]
+    return ev
+
+
+def scan_once():
+    STATE['scanning'] = True
+    try:
+        p = inventory.build(CFG)
+        idx = pipeline_index()
+        for r in p['rows']:
+            d = f"{ROOT}/{r['night_date']}/{r['dir']}"
+            r['plots'] = (sorted(glob.glob(d + '/*.png')) if os.path.isdir(d) else []) + \
+                         sorted(glob.glob(os.path.join(MIRROR, r['night_date'], r['dir'], '*.png')))
+            spec = f"{SPECTRUM_DIR}/{r['id']}.png"
+            r['spectrum_plot'] = spec if os.path.exists(spec) else ''
+            r['pipelines'] = pipeline_evidence(r, idx)
+        try:
+            p['disk_usage'] = disk_usage(p['rows'])
+        except Exception as e:
+            p['disk_usage'] = []; p['warnings'].append(f'disk usage failed: {type(e).__name__}: {e}')
+        p['presto_enabled'] = bool(CFG.get('presto_enabled'))
+        p['run_flags'] = run_flags()
+        p['body'] = json.dumps(p).encode()
+        STATE['payload'], STATE['error'] = p, None
+    except Exception as e:
+        STATE['error'] = f'{type(e).__name__}: {e}'
+    finally:
+        STATE['scanning'] = False
+
+
+def scanner():
+    while True:
+        scan_once()
+        time.sleep(CFG.get('rescan_seconds', 300))
+
+
+# ---------------- running jobs ----------------
+JOB_PATTERNS = [
+    ('extracting voltages', re.compile(r'lofar_udp_extractor .*-o (\S+)')),
+    ('rawspec', re.compile(r'^rawspec .* (\S+)$')),
+    ('bandpass plot', re.compile(r'plot-bandpass\.py -f (\S+)')),
+    ('dicing bugged filterbanks', re.compile(r'dice_bugged(?:_standalone)?\.py')),
+    ('making missing plots', re.compile(r'plot_missing\.py')),
+    ('processing queue', re.compile(r'run_queue_\S+\.sh')),
+    ('PRESTO fold', re.compile(r'presto_atnf\.sh (\S+)')),
+]
+
+
+def _raw_hdr(fn, keys=('STT_IMJD', 'STT_SMJD')):
+    try:
+        b = open(fn, 'rb').read(80 * 120).decode('ascii', 'replace')
+    except OSError:
+        return {}
+    d = {}
+    for i in range(0, len(b), 80):
+        c = b[i:i + 80]
+        if c.startswith('END'): break
+        k, _, v = c.partition('=')
+        if k.strip() in keys: d[k.strip()] = v.strip().strip("'").strip()
+    return d
+
+
+def _raw_files(d, target):
+    pat = re.compile(re.escape(target) + r'\.(\d+)\.raw$')
+    out = []
+    try:
+        for e in os.scandir(d):
+            m = pat.match(e.name)
+            if m: out.append((int(m.group(1)), e.path))
+    except OSError:
+        pass
+    return sorted(out)
+
+
+def _etime_s(et):
+    d, _, hms = et.rpartition('-'); parts = [int(x) for x in hms.split(':')]
+    while len(parts) < 3: parts.insert(0, 0)
+    return (int(d) if d else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def _count_lines(fn, prefixes):
+    n = 0
+    try:
+        for l in open(fn, errors='replace'):
+            if l.startswith(prefixes): n += 1
+    except OSError:
+        pass
+    return n
+
+
+def active_jobs():
+    """Every pipeline stage running on this machine, with progress where it can be measured from files."""
+    act = []
+    ps = subprocess.run(['ps', '-e', '-o', 'pid=', '-o', 'etime=', '-o', 'args='], capture_output=True, text=True).stdout.splitlines()
+    for line in ps:
+        pid, et, args = (line.strip().split(None, 2) + ['', ''])[:3]
+        if 'bin/bash -c' in args or args.startswith('grep'): continue
+        j = None
+        m = re.search(r'lofar_udp_extractor .*-o (\S+)\.\[\[iter\]\]\.raw', args)
+        if m:
+            out = m.group(1); d, target = os.path.dirname(out), os.path.basename(out)
+            raws = _raw_files(d, target)
+            text, prog = f'{len(raws)} .raw files written', None
+            if len(raws) >= 2:
+                a, b = _raw_hdr(raws[0][1]), _raw_hdr(raws[-2][1])
+                try:
+                    secs = (int(b['STT_IMJD']) - int(a['STT_IMJD'])) * 86400 + float(b['STT_SMJD']) - float(a['STT_SMJD'])
+                    nominal = 4780 if target.startswith('LOFTS') else None
+                    text = f'{secs / 60:.1f} min of data extracted' + (' of ~80 min (nominal LOFTS scan)' if nominal else '')
+                    prog = min(1, secs / nominal) if nominal else None
+                except (KeyError, ValueError):
+                    pass
+            if '-u ' in args: text += ' · partial lanes'
+            j = dict(job='Voltage extraction (lofar_udp_extractor)', target=out.replace(ROOT + '/', ''), progress=prog, text=text)
+        elif re.match(r'(\S*/)?rawspec ', args):
+            stem = args.split()[-1]; d, target = os.path.dirname(stem), os.path.basename(stem)
+            raws = _raw_files(d, target); cur = None
+            try:
+                for fd in os.listdir(f'/proc/{pid}/fd'):
+                    t = os.readlink(f'/proc/{pid}/fd/{fd}')
+                    mm = re.search(re.escape(target) + r'\.(\d+)\.raw$', t)
+                    if mm: cur = int(mm.group(1))
+            except OSError:
+                pass
+            n = len(raws)
+            j = dict(job='Filterbank generation (rawspec)', target=stem.replace(ROOT + '/', ''),
+                     progress=(cur + 1) / n if cur is not None and n else None,
+                     text=f'reading .raw file {cur + 1} of {n}' if cur is not None else f'{n} .raw files')
+        elif 'plot-bandpass.py' in args:
+            m = re.search(r'-f (\S+)', args)
+            j = dict(job='Bandpass plot (plot-bandpass.py)', target=(m.group(1) if m else '').replace(ROOT + '/', ''), progress=None, text='')
+        elif 'slack-bandpass.py' in args:
+            j = dict(job='Slack upload of bandpass plots', target=args.split()[-1].replace(ROOT + '/', ''), progress=None, text='')
+        elif re.search(r'dice_bugged(_standalone)?\.py', args) and '--execute' in args:
+            outs = sorted(glob.glob(f'{ROOT}/bandpass-bug/dice_stdout_{CFG["station"]}_*.txt'))
+            text, prog = '', None
+            if outs:
+                lines = open(outs[-1], errors='replace').read().split('=== resume')[-1].splitlines()
+                tot = next((int(x.split()[1]) for x in lines if x.startswith('EXECUTE:')), None)
+                done = sum(1 for x in lines if re.match(r'^(DONE|ALREADY_DONE|ERROR|SKIP|VERIFY_FAILED|NO_SPACE|MISSING|CONFLICT|PARTIAL_EXISTS)\b', x))
+                last = next((x.split()[1] for x in reversed(lines) if x.startswith('DONE ')), '')
+                if tot: text, prog = f'{done} of {tot} files handled (this run) · last: {os.path.basename(last)}', done / tot
+            j = dict(job='Bandpass-bug dicing', target='lane-0 cuts of BUGGED filterbanks', progress=prog, text=text)
+        elif 'plot_missing.py' in args and '--workers' in args:
+            outs = sorted(glob.glob(f'{ROOT}/logs/plots/plot_missing_stdout_*.txt'))
+            text, prog = '', None
+            if outs:
+                first = open(outs[-1], errors='replace').readline()
+                mm = re.match(r'(\d+) plots to make', first)
+                ok = _count_lines(outs[-1], ('OK ', 'ERROR '))
+                if mm: text, prog = f'{ok} of {mm.group(1)} plots made (not sent to Slack)', ok / int(mm.group(1))
+            j = dict(job='Missing bandpass plots (plot_missing.py)', target='scans without PNGs', progress=prog, text=text)
+        elif re.search(r'run_queue_\S+\.sh', args):
+            script = re.search(r'(\S*run_queue_\S+\.sh)', args).group(1)
+            try:
+                order = list(dict.fromkeys(re.findall(r'LOFTS\d{4}', open(script).read())))
+                logf = re.search(r'^L=(\S+)', open(script).read(), re.M).group(1)
+                log = open(logf, errors='replace').read()
+                started = [t for t in order if re.search(rf'START (partial )?\S*{t}', log)]
+                ended = [t for t in order if re.search(rf'END (partial )?\S*{t}', log)]
+                waiting = 'queue waiting for pids' in log and not started
+                rem = [t for t in order if t not in ended]
+                text = ('waiting for the current batch to finish · ' if waiting else '') + f'{len(ended)} of {len(order)} done · remaining: {", ".join(rem) or "none"}'
+                prog = len(ended) / len(order) if order else None
+            except (OSError, AttributeError):
+                text, prog = '', None
+            j = dict(job='Processing queue', target=os.path.basename(script), progress=prog, text=text)
+        elif 'presto_atnf.sh' in args and not args.startswith(('nice', 'ionice')):
+            continue        # reported from the PRESTO queue below (with step and percent)
+        if j:
+            j.update(elapsed=et, elapsed_s=_etime_s(et) if et else 0); act.append(j)
+    seen = {}
+    for j in act:
+        k = (j['job'], j['target'])
+        if k not in seen or j['elapsed_s'] > seen[k]['elapsed_s']: seen[k] = j
+    act = list(seen.values())
+    for r in presto_queue.summary()['running']:
+        night, d = r['scan'].split('/', 1)
+        st = presto_queue.status(presto_queue.make_key(r['kind'], night, d)) or {}
+        pct = re.findall(r'(\d+(?:\.\d+)?)\s*%', (st.get('log_tail') or '')[-600:])
+        extra = f" · {len(st.get('pulsars', []))} pulsar(s)" if r['kind'] == 'presto' else ''
+        if r['kind'] == 'voltage': continue      # its extractor/rawspec processes are reported above with real progress
+        act.append(dict(job=presto_queue.KIND_LABEL[r['kind']] + ' (explorer queue)', target=r['scan'], progress=float(pct[-1]) / 100 if pct else None,
+                        text=f"{r['step']}" + (f' · {pct[-1]}% of this step' if pct else '') + extra, elapsed='', elapsed_s=0, started=r['started']))
+    for q in presto_queue.all_jobs():
+        if q['state'] == 'queued' and q['kind'] == 'voltage' and q.get('step', '').startswith('waiting'):
+            act.append(dict(job='Filterbank generation from voltages (explorer queue)', target=f"{q['night_date']}/{q['dir']}", progress=None,
+                            text=q['step'], elapsed='', elapsed_s=0, started=q['created']))
+    return act
+
+
+LOG_ROOTS = [f'{ROOT}/logs/filgen', f'{ROOT}/logs/plots', os.path.join(HERE, 'jobs', 'logs'), f'{ROOT}/bandpass-bug']
+
+
+def _ts(txt):
+    for fmt in ('%a %b %d %H:%M:%S %Z %Y', '%a %d %b %H:%M:%S %Z %Y'):
+        try: return datetime.datetime.strptime(txt.strip(), fmt).strftime('%Y-%m-%dT%H:%M:%SZ')
+        except ValueError: pass
+    return ''
+
+
+def history():
+    """Past and current pipeline jobs on this station, rebuilt from the logs and queue files on disk."""
+    H = []
+    ps = subprocess.run(['ps', '-e', '-o', 'args='], capture_output=True, text=True).stdout
+    today = datetime.datetime.utcnow().strftime('%Y-%m-%d')
+    # 1. PRESTO ATNF folds (explorer queue)
+    for j in presto_queue.all_jobs():
+        det = (f"{len(j['pulsars'])} pulsar(s): " + ', '.join(p['psrj'] for p in j['pulsars'])[:200]) if j['kind'] == 'presto' else j.get('detail', '')
+        H.append(dict(type=presto_queue.KIND_LABEL[j['kind']] + ' (explorer)', target=f"{j['night_date']}/{j['dir']}", started=j.get('started') or j['created'],
+                      finished=j.get('finished') or '', result=j['state'], detail=det + (f" · last step: {j['step']}" if j.get('step') else ''), log=j['log']))
+    # 2. filterbank generation: exit codes from the batch/queue logs written by the Claude session
+    exits = {}
+    for f in glob.glob(f'{ROOT}/logs/filgen/claude_*.out'):
+        for l in open(f, errors='replace'):
+            m = re.match(r'=== (\S+) END (?:partial )?(\S+?)(?: exit (\d+))?$', l.strip())
+            if m: exits[os.path.basename(m.group(2))] = (m.group(3), m.group(1))
+    for f in sorted(glob.glob(f'{ROOT}/logs/filgen/*.out')):
+        b = os.path.basename(f)
+        if b.startswith('claude_'): continue
+        txt = open(f, errors='replace').read()
+        err = open(f[:-4] + '.err', errors='replace').read() if os.path.exists(f[:-4] + '.err') else ''
+        if '_partial_' in b:
+            m = re.search(r'target=(\S+)', txt)
+            dry = 'Mode: DRY-RUN' in txt
+            ok = re.search(r'done \(ok=(\w+)\)', txt)
+            t = re.findall(r'===== (\S+) ', txt)
+            H.append(dict(type='Partial-lane filterbanks' + (' (dry run)' if dry else ''), target=m.group(1) if m else b,
+                          started=t[0] if t else '', finished=t[-1] if len(t) > 1 else '',
+                          result=('done' if ok.group(1) == 'true' else 'failed') if ok else ('running' if not dry else 'unknown'),
+                          detail='', log=f))
+            continue
+        st = re.search(r'Script started at (.+?) =====', txt); fi = re.search(r'Script finished at (.+?) =====', txt)
+        targets = list(dict.fromkeys(re.findall(r'Processing Target : (\S+)', txt)))
+        scan = targets[0] if targets else b.rsplit('_', 1)[0]
+        ex = exits.get(f'scan_{scan}') or exits.get(scan)
+        if re.search(r'FATAL|Failed to|Traceback', err + txt): res = 'failed'
+        elif ex and ex[0] not in (None, '0'): res = 'failed'
+        elif fi and ('Cleaning raw files' in txt or 'Uploaded:' in txt or (ex and ex[0] == '0')): res = 'done'
+        elif not fi: res = 'running' if re.search(r'filterbank-gen-lofts\.sh \S*' + re.escape(scan) + r'\b', ps) else 'incomplete (no finish line)'
+        else: res = 'finished (result not logged)'
+        reason = next((l.strip() for l in (err + txt).splitlines() if re.search(r'FATAL|Failed to', l)), '')
+        H.append(dict(type='Filterbank generation (filterbank-gen-lofts.sh)', target=', '.join(targets) or b,
+                      started=_ts(st.group(1)) if st else '', finished=_ts(fi.group(1)) if fi else '',
+                      result=res, detail=reason[:200], log=f))
+    # 3. bandpass-bug dicing, grouped per day
+    for tsv in glob.glob(f'{ROOT}/bandpass-bug/dice_log_{CFG["station"]}_*.tsv'):
+        days = {}
+        for r in csv.DictReader(open(tsv), delimiter='\t'):
+            d = days.setdefault(r['utc'][:10], {'first': r['utc'], 'last': r['utc'], 'n': {}})
+            d['last'] = max(d['last'], r['utc']); d['first'] = min(d['first'], r['utc'])
+            d['n'][r['status']] = d['n'].get(r['status'], 0) + 1
+        out = sorted(glob.glob(f'{ROOT}/bandpass-bug/dice_stdout_{CFG["station"]}_*.txt'))
+        for day, d in days.items():
+            H.append(dict(type='Bandpass-bug dicing', target='BUGGED filterbanks', started=d['first'] + 'Z', finished=d['last'] + 'Z',
+                          result=('running' if day == today and re.search(r'dice_bugged\S*\.py .*--execute', ps) else 'done') if not d['n'].get('VERIFY_FAILED') else 'check', detail=', '.join(f'{k} {v}' for k, v in sorted(d['n'].items())),
+                          log=out[-1] if out else tsv))
+    # 4. missing-plot runs, grouped per day
+    for tsv in glob.glob(f'{ROOT}/logs/plots/plot_missing_*.tsv'):
+        days = {}
+        for r in csv.DictReader(open(tsv), delimiter='\t'):
+            d = days.setdefault(r['utc'][:10], {'first': r['utc'], 'last': r['utc'], 'n': {}})
+            d['last'] = max(d['last'], r['utc']); d['first'] = min(d['first'], r['utc'])
+            d['n'][r['status']] = d['n'].get(r['status'], 0) + 1
+        outs = sorted(glob.glob(f'{ROOT}/logs/plots/plot_missing_stdout_*.txt'))
+        for day, d in days.items():
+            H.append(dict(type='Missing bandpass plots', target='scans without PNGs (no Slack)', started=d['first'] + 'Z', finished=d['last'] + 'Z',
+                          result='running' if day == today and 'plot_missing.py --workers' in ps else 'done',
+                          detail=', '.join(f'{k} {v}' for k, v in sorted(d['n'].items())), log=outs[-1] if outs else tsv))
+    for h in H: h['station'] = CFG['station']; h['log'] = h['log'] if h['log'] and os.path.exists(h['log']) else ''
+    return sorted(H, key=lambda h: h['started'] or h['finished'] or '', reverse=True)
+
+
+def jobs():
+    out = []
+    ps = subprocess.run(['ps', '-e', '-o', 'etime=', '-o', 'args='], capture_output=True, text=True).stdout.splitlines()
+    for line in ps:
+        et, _, args = line.strip().partition(' ')
+        if 'bin/bash -c' in args or 'grep' in args: continue
+        for name, pat in JOB_PATTERNS:
+            m = pat.search(args)
+            if m:
+                detail = m.group(1) if m.groups() else ''
+                detail = re.sub(r'\.\[\[iter\]\]\.raw$', '', detail)
+                out.append({'job': name, 'elapsed': et, 'detail': detail.replace(ROOT + '/', '')})
+                break
+    seen, uniq = set(), []
+    for j in out:
+        k = (j['job'], j['detail'])
+        if k not in seen: seen.add(k); uniq.append(j)
+    disks = []
+    for dsk in CFG.get('disks', []):
+        try:
+            u = shutil.disk_usage(dsk); disks.append({'path': dsk, 'free_tb': round(u.free / 1e12, 2), 'used_pct': round(100 * u.used / u.total, 1)})
+        except OSError:
+            pass
+    dice = sorted(glob.glob(f'{ROOT}/bandpass-bug/dice_log_{CFG["station"]}_*.tsv'))
+    dice_summary = {}
+    if dice:
+        for r in csv.DictReader(open(dice[-1]), delimiter='\t'):
+            dice_summary[r['status']] = dice_summary.get(r['status'], 0) + 1
+    plots = sorted(glob.glob(f'{ROOT}/logs/plots/plot_missing_{CFG["station"]}_*.tsv'))
+    plot_summary = {}
+    if plots:
+        for r in csv.DictReader(open(plots[-1]), delimiter='\t'):
+            plot_summary[r['status']] = plot_summary.get(r['status'], 0) + 1
+    return {'station': CFG['station'], 'utc': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'presto_queue': presto_queue.summary(),
+            'jobs': uniq, 'active': active_jobs(), 'disks': disks, 'dice_log': dice_summary, 'plot_log': plot_summary}
+
+
+# ---------------- HTTP ----------------
+class H(BaseHTTPRequestHandler):
+    def cors(self):
+        o = self.headers.get('Origin', '')
+        if ORIGIN_OK.match(o):
+            self.send_header('Access-Control-Allow-Origin', o)
+            self.send_header('Vary', 'Origin')
+
+    def send(self, code, body, ctype='application/json', cache=False):
+        self.send_response(code)
+        self.cors()
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'max-age=86400' if cache else 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def err(self, code, msg):
+        self.send(code, json.dumps({'error': msg}).encode())
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_OPTIONS(self):
+        self.send_response(204); self.cors()
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.end_headers()
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path not in ('/api/peer-cache', '/api/presto', '/api/run'): return self.err(404, 'not found')
+        o = self.headers.get('Origin', '')
+        if o and not ORIGIN_OK.match(o): return self.err(403, 'origin not allowed')
+        if 'application/json' not in self.headers.get('Content-Type', ''): return self.err(415, 'json only')
+        n = int(self.headers.get('Content-Length', 0))
+        if n <= 0 or n > 60 * 2**20: return self.err(413, 'bad size')
+        if u.path == '/api/run':
+            try:
+                req = json.loads(self.rfile.read(n))
+                kind = req.get('kind')
+                if kind not in ('voltage', 'bliss', 'transientx'): return self.err(400, 'unknown kind')
+                r = find_row(req['night_date'], req['dir'])
+                if r is None: return self.err(404, 'scan not found')
+                if kind == 'transientx':
+                    with _submit_lock:
+                        spec = tx_spec(r, req.get('params', {}))
+                        job = presto_queue.submit(spec)
+                    return self.send(200, json.dumps(presto_queue.status(spec['key']) or job).encode())
+                key = presto_queue.make_key(kind, r['night_date'], r['dir'])
+                st = presto_queue.status(key)
+                if st and st['state'] in ('queued', 'running', 'done'):
+                    return self.send(200, json.dumps(dict(st, note='already ' + st['state'])).encode())
+                with _submit_lock:
+                    spec = voltage_spec(r) if kind == 'voltage' else bliss_spec(r)
+                    presto_queue.submit(spec)
+                return self.send(200, json.dumps(presto_queue.status(key)).encode())
+            except ValueError as e:
+                return self.err(400, str(e))
+            except Exception as e:
+                return self.err(500, f'{type(e).__name__}: {e}')
+        if u.path == '/api/presto':
+            if not CFG.get('presto_enabled'): return self.err(403, f"PRESTO runs are disabled on {CFG['station']}")
+            try:
+                req = json.loads(self.rfile.read(n))
+                r = find_row(req['night_date'], req['dir'])
+                if r is None: return self.err(404, 'scan not found')
+                key = f"{r['night_date']}|{r['dir']}"
+                st = presto_queue.status(key)
+                if st and st['state'] in ('queued', 'running', 'done'):
+                    return self.send(200, json.dumps(dict(st, note='already ' + st['state'])).encode())
+                spec = presto_spec(r)
+                spec['ncpus'] = CFG.get('presto_ncpus', 8)
+                job = presto_queue.submit(spec)
+                return self.send(200, json.dumps(presto_queue.status(key) or job).encode())
+            except ValueError as e:
+                return self.err(400, str(e))
+            except Exception as e:
+                return self.err(500, f'{type(e).__name__}: {e}')
+        try:
+            data = json.loads(self.rfile.read(n))
+            st = data['station']
+            if not re.fullmatch(r'[A-Z]{2}\d{3}', st) or st == CFG['station'] or not isinstance(data.get('rows'), list):
+                return self.err(400, 'bad payload')
+            data['cached_utc'] = datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+            fn = os.path.join(PEERS, f'{st}.json')
+            open(fn + '.tmp', 'w').write(json.dumps(data)); os.replace(fn + '.tmp', fn)
+            return self.send(200, json.dumps({'ok': True, 'cached_utc': data['cached_utc']}).encode())
+        except Exception as e:
+            return self.err(400, f'{type(e).__name__}: {e}')
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        try:
+            if u.path in ('/', '/index.html'):
+                return self.send(200, open(os.path.join(HERE, 'index.html'), 'rb').read(), 'text/html; charset=utf-8')
+            if u.path == '/api/site':
+                p = STATE['payload']
+                return self.send(200, json.dumps({'station': CFG['station'], 'peers': CFG.get('peers', []),
+                                                  'generated_utc': p and p['generated_utc'], 'scanning': STATE['scanning'],
+                                                  'rescan_seconds': CFG.get('rescan_seconds', 300), 'error': STATE['error']}).encode())
+            if u.path == '/api/rows':
+                if STATE['payload'] is None:
+                    return self.err(503, 'first scan still running' if not STATE['error'] else STATE['error'])
+                return self.send(200, STATE['payload']['body'])
+            if u.path == '/api/jobs':
+                return self.send(200, json.dumps(jobs()).encode())
+            if u.path == '/api/peer-cache':
+                st = q.get('station', '')
+                if st:
+                    fn = os.path.join(PEERS, f'{st}.json')
+                    if not re.fullmatch(r'[A-Z]{2}\d{3}', st) or not os.path.exists(fn): return self.err(404, 'no cache')
+                    return self.send(200, open(fn, 'rb').read())
+                return self.send(200, json.dumps([os.path.basename(f)[:-5] for f in glob.glob(PEERS + '/*.json')]).encode())
+            if u.path in ('/transientx', '/transientx.html'):
+                return self.send(200, open(os.path.join(HERE, 'transientx.html'), 'rb').read(), 'text/html; charset=utf-8')
+            if u.path == '/api/tx/info':
+                r = find_row(q['night_date'], q['dir'])
+                if r is None: return self.err(404, 'scan not found')
+                info = {k: r[k] for k in ('station', 'night_date', 'id', 'dir', 'utc_start', 'status', 'bandpass_bug', 'ra_deg', 'dec_deg', 'fil_tobs_s')}
+                info.update(defaults=TX_DEFAULTS, limits=TX_LIMITS, enabled=run_flags()['transientx'], ncpu=os.cpu_count())
+                try:
+                    src = tx_source(r); h = inventory.read_header(src)
+                    flow, ftop, df, dt = ddplan_mod.band_from_header(h)
+                    info.update(source=src, band=[flow, ftop], df=df, dt_ms=dt, nchans=h['nchans'])
+                except ValueError as e:
+                    info.update(source='', error=str(e))
+                return self.send(200, json.dumps(info).encode())
+            if u.path == '/api/ddplan':
+                r = find_row(q['night_date'], q['dir'])
+                if r is None: return self.err(404, 'scan not found')
+                p = tx_params({k: v for k, v in q.items() if k in TX_LIMITS})
+                return self.send(200, json.dumps(tx_plan(tx_source(r), p)).encode())
+            if u.path == '/api/tx/runs':
+                pref = presto_queue.make_key('transientx', q['night_date'], q['dir']) + '#'
+                runs = []
+                for j in sorted((j for j in presto_queue.all_jobs() if j['key'].startswith(pref)), key=lambda j: j['created'], reverse=True):
+                    st = presto_queue.status(j['key'])
+                    if st['id'] != j['id']: continue          # only the newest submission per parameter set
+                    runs.append(dict(st, outputs=tx_outputs(j['workdir'])))
+                return self.send(200, json.dumps(runs).encode())
+            if u.path == '/api/history':
+                return self.send(200, json.dumps(history()).encode())
+            if u.path == '/api/log':
+                p = os.path.realpath(q.get('p', ''))
+                if not any(p.startswith(os.path.realpath(a) + os.sep) for a in LOG_ROOTS) or not os.path.isfile(p) \
+                        or not p.endswith(('.log', '.out', '.err', '.txt', '.tsv')):
+                    return self.err(404, 'not found')
+                with open(p, 'rb') as fh:
+                    fh.seek(max(0, os.path.getsize(p) - 400000)); body = fh.read()
+                body = re.sub(rb'[^\n]*\r', b'', body)          # keep only the last state of \r progress lines
+                return self.send(200, body, 'text/plain; charset=utf-8')
+            if u.path == '/api/atnf':
+                ra, dec = float(q['ra']), float(q['dec'])
+                mjd = mjd_of(q['utc']) if q.get('utc') else None
+                psrs = atnf_near(ra, dec, min(float(q.get('r', FIELD_R)), 10.0), mjd)
+                return self.send(200, json.dumps({'version': _ATNF['version'], 'radius': float(q.get('r', FIELD_R)),
+                                                  'beam_fwhm': BEAM_FWHM, 'pulsars': psrs}).encode())
+            if u.path == '/api/run':
+                kind = q.get('kind', 'presto')
+                key = presto_queue.make_key(kind, q['night_date'], q['dir'])
+                st = presto_queue.status(key)
+                ok, why = run_flags().get(kind, (False, 'unknown kind'))
+                outs = presto_queue.outputs(st['workdir'], kind) if st else []
+                if not outs and kind == 'bliss':
+                    for wd in (f"{ROOT}/{q['night_date']}/{q['dir']}", os.path.join(PRESTO_MIRROR, q['night_date'], q['dir'])):
+                        outs += presto_queue.outputs(wd, 'bliss')
+                return self.send(200, json.dumps({'enabled': ok, 'reason': why, 'job': st, 'outputs': outs}).encode())
+            if u.path == '/api/presto':
+                if 'night_date' in q:
+                    key = f"{q['night_date']}|{q['dir']}"
+                    st = presto_queue.status(key)
+                    r = find_row(q['night_date'], q['dir'])
+                    wd = st['workdir'] if st else (f"{ROOT}/{q['night_date']}/{q['dir']}" if r and os.access(f"{ROOT}/{q['night_date']}/{q['dir']}", os.W_OK)
+                                                   else os.path.join(PRESTO_MIRROR, q['night_date'], q['dir']))
+                    return self.send(200, json.dumps({'enabled': bool(CFG.get('presto_enabled')), 'job': st,
+                                                      'outputs': presto_queue.outputs(wd)}).encode())
+                return self.send(200, json.dumps(presto_queue.summary()).encode())
+            if u.path == '/api/simbad':
+                ra, dec = float(q['ra']), float(q['dec'])
+                radius = min(float(q.get('r', 3)), 5.0)
+                cat = q.get('cat', 'notable')
+                if cat not in ('all', 'notable', *GROUPS): return self.err(400, 'bad cat')
+                top = min(int(q.get('top', 2000)), 10000)
+                return self.send(200, cached(f'simbad|{ra:.4f}|{dec:.4f}|{radius}|{cat}|{top}', '.json', lambda: simbad(ra, dec, radius, cat, top)))
+            if u.path == '/api/sky':
+                ra, dec = float(q['ra']), float(q['dec'])
+                fov = min(float(q.get('fov', 6.6)), 20.0)
+                survey = q.get('survey', 'SDSS9')
+                if survey not in HIPS: return self.err(400, 'bad survey')
+                size = min(int(q.get('size', 800)), 1600)
+                return self.send(200, cached(f'sky|{ra:.4f}|{dec:.4f}|{fov}|{survey}|{size}', '.jpg', lambda: sky(ra, dec, fov, survey, size)), 'image/jpeg', cache=True)
+            if u.path == '/file':
+                p = os.path.realpath(q.get('p', ''))
+                if not p.endswith('.png') or not any(p.startswith(a + os.sep) for a in allowed_roots()) or not os.path.isfile(p):
+                    return self.err(404, 'not found')
+                return self.send(200, open(p, 'rb').read(), 'image/png', cache=True)
+            return self.err(404, 'not found')
+        except KeyError as e:
+            return self.err(400, f'missing parameter {e}')
+        except Exception as e:
+            return self.err(502, f'{type(e).__name__}: {e}')
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser(); ap.add_argument('--port', type=int, default=8765)
+    a = ap.parse_args()
+    threading.Thread(target=scanner, daemon=True).start()
+    if CFG.get('presto_enabled'):
+        threading.Thread(target=presto_queue.worker, args=('presto', CFG.get('presto_ncpus', 8)), daemon=True).start()
+    if CFG.get('voltage_enabled'):
+        threading.Thread(target=presto_queue.worker, args=('voltage', 0, voltage_gate), daemon=True).start()
+    if CFG.get('bliss_enabled'):
+        threading.Thread(target=presto_queue.worker, args=('bliss', 0), daemon=True).start()
+    if CFG.get('transientx_enabled'):
+        threading.Thread(target=presto_queue.worker, args=('transientx', 0), daemon=True).start()
+    print(f"LOFTS explorer ({CFG['station']}) on http://127.0.0.1:{a.port}/", flush=True)
+    ThreadingHTTPServer(('127.0.0.1', a.port), H).serve_forever()

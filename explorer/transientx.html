@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TransientX Search</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f7f8fa; --panel: #ffffff; --text: #191919; --muted: #666666; --line: #e2e5ea; --accent: #257de0;
+  --ok: #1a7f37; --warn: #b35900; --bad: #c62828; --chip: #eef1f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root { color-scheme: dark; --bg: #121212; --panel: #191919; --text: #efefef; --muted: #9c9c9c; --line: #2e2e2e;
+          --accent: #338ced; --ok: #4cc26b; --warn: #f0a14a; --bad: #ff6b6b; --chip: #262626; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+header { padding: 14px 18px; background: var(--panel); border-bottom: 1px solid var(--line); }
+h1 { font-size: 17px; margin: 0 0 2px; } h2 { font-size: 14px; margin: 0 0 8px; } h3 { font-size: 13px; margin: 10px 0 6px; }
+.note { color: var(--muted); font-size: 12px; }
+main { padding: 14px 18px 40px; display: grid; grid-template-columns: minmax(320px, 460px) minmax(0, 1fr); gap: 14px; align-items: start; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+.leftcol { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-width: 0; }
+.field { display: grid; grid-template-columns: 150px 1fr; gap: 8px; align-items: center; margin: 6px 0; }
+.field label { color: var(--muted); }
+.field code { font-size: 11px; color: var(--muted); }
+input, button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+input[type=number] { width: 110px; }
+input[type=range] { width: 100%; accent-color: var(--accent); padding: 0; border: 0; }
+.range { display: grid; grid-template-columns: 1fr 110px; gap: 8px; align-items: center; }
+.rangebox { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 10px 0; }
+.rangebox .lab { font-weight: 600; margin-bottom: 4px; }
+button.go { font-weight: 650; padding: 6px 14px; border-color: var(--accent); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+pre { font-size: 11px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; overflow: auto; white-space: pre-wrap; word-break: break-all; margin: 6px 0; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; }
+th, td { text-align: left; padding: 3px 8px 3px 0; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 600; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.run { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-bottom: 12px; }
+.state-done { color: var(--ok); font-weight: 650; } .state-failed { color: var(--bad); font-weight: 650; }
+.state-running, .state-queued { color: var(--accent); font-weight: 650; }
+.figs { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; }
+figure { margin: 0; border: 1px solid var(--line); border-radius: 6px; padding: 4px; background: var(--panel); }
+figure img { width: 100%; display: block; background: #fff; border-radius: 4px; }
+figcaption { font-size: 11px; color: var(--muted); margin-top: 3px; }
+.summary img { width: 100%; background: #fff; border-radius: 6px; border: 1px solid var(--line); }
+.err { color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>TransientX single-pulse search</h1>
+  <div id="scan" class="note">Loading…</div>
+</header>
+<main>
+  <div class="leftcol">
+  <section class="card" aria-label="Settings">
+    <h2>Settings</h2>
+    <div class="note" id="src"></div>
+    <div class="rangebox">
+      <div class="lab">DM range [pc cm⁻³] <span class="note">(de-dispersion plan from DM-me-maybe.py)</span></div>
+      <div class="range"><input type="range" id="dminR" min="0" max="2000" step="1" aria-label="Minimum DM slider"><input type="number" id="dmin" step="0.1" aria-label="Minimum DM"></div>
+      <div class="range"><input type="range" id="dmaxR" min="1" max="2000" step="1" aria-label="Maximum DM slider"><input type="number" id="dmax" step="0.1" aria-label="Maximum DM"></div>
+    </div>
+    <div class="rangebox">
+      <div class="lab">Pulse width range [s] <span class="note">(--minw / --maxw; slider is logarithmic)</span></div>
+      <div class="range"><input type="range" id="minwR" min="-4" max="0" step="0.01" aria-label="Minimum width slider"><input type="number" id="minw" step="0.0001" aria-label="Minimum width"></div>
+      <div class="range"><input type="range" id="maxwR" min="-4" max="0" step="0.01" aria-label="Maximum width slider"><input type="number" id="maxw" step="0.001" aria-label="Maximum width"></div>
+    </div>
+    <div class="field"><label for="thre">S/N threshold</label><span><input type="number" id="thre" step="0.1"> <code>--thre</code></span></div>
+    <div class="field"><label for="threads">Threads</label><span><input type="number" id="threads" step="1"> <code>-t</code> <span class="note" id="cores"></span></span></div>
+    <div class="field"><label for="seglen">Segment length [s]</label><span><input type="number" id="seglen" step="0.5"> <code>-l</code></span></div>
+    <div class="field"><label for="overlap">Overlap ratio</label><span><input type="number" id="overlap" step="0.05"> <code>--overlap</code></span></div>
+    <div class="field"><label for="radius">DBSCAN radius [ms]</label><span><input type="number" id="radius" step="1"> <code>-r</code></span></div>
+    <div class="field"><label for="neighbors">DBSCAN neighbours</label><span><input type="number" id="neighbors" step="1"> <code>-k</code></span></div>
+    <div class="field"><label for="snrloss">Plan S/N loss</label><span><input type="number" id="snrloss" step="0.01"> <span class="note">ddplan column</span></span></div>
+    <div class="field"><label>Flags</label><span><label><input type="checkbox" id="iqr"> <code>--iqr</code></label> &nbsp; <label><input type="checkbox" id="verbose"> <code>-v</code></label></span></div>
+    <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
+      <button class="go" id="go">Launch TransientX</button><button id="reset">Reset to defaults</button>
+    </div>
+    <div id="gostat" class="note" style="margin-top:6px"></div>
+    <h3>De-dispersion plan <span class="note" id="trials"></span></h3>
+    <table><thead><tr><th>DM start</th><th>DM stop</th><th>ΔDM</th><th>Trials</th></tr></thead><tbody id="plan"></tbody></table>
+    <pre id="ddtxt"></pre>
+    <h3>Command</h3>
+    <pre id="cmd"></pre>
+    <div class="note">Defaults are your command: <code>transientx_fil -v -t 64 --iqr -l 10 --overlap 0.1 --minw 0.003 --maxw 0.05 --thre 7.3 -r 16 -k 3</code>. Its <code>--dms/--ddm/--ndm</code> are replaced by <code>--ddplan</code> (the plan above, td = fd = 1 because DM-me-maybe.py does not choose downsampling). Runs are queued one at a time; launching the same settings again returns the existing run.</div>
+  </section>
+  <section class="card" aria-label="Nearby pulsars">
+    <h2>Nearby ATNF pulsars <span class="note" id="psrver"></span></h2>
+    <div class="range" style="max-width:520px"><input type="range" id="psrR" min="0.1" max="10" step="0.1" aria-label="Search radius slider"><span><input type="number" id="psrr" step="0.1" min="0.1" max="10" aria-label="Search radius in degrees" style="width:80px"> [deg]</span></div>
+    <div class="note" id="psrnote"></div>
+    <div style="overflow:auto;max-height:320px;margin-top:6px"><table><thead><tr><th>PSR J</th><th>PSR B</th><th>Sep [deg]</th><th>In beam</th><th>DM [pc cm⁻³]</th><th>In DM range</th><th>P [s]</th><th>W50 [ms]</th><th>W10 [ms]</th></tr></thead><tbody id="psrs"></tbody></table></div>
+  </section>
+  </div>
+  <section class="card" aria-label="Runs">
+    <h2>Runs for this scan</h2>
+    <div class="note">Summary plot from LOFTS-Scripts/transientX/transientX-summary.py and the 5 brightest candidates (by S/N) of each run. Refreshes every 15 s while a run is queued or running.</div>
+    <div id="runs" style="margin-top:10px"></div>
+  </section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const P = new URLSearchParams(location.search);
+const night = P.get('night_date'), dir = P.get('dir');
+let info = null, timer = null, planTimer = null;
+const NUM = ['dmin', 'dmax', 'minw', 'maxw', 'thre', 'threads', 'seglen', 'overlap', 'radius', 'neighbors', 'snrloss'];
+
+async function getJSON(u) { const r = await fetch(u); const j = await r.json(); if (!r.ok || j.error) throw new Error(j.error || r.status); return j; }
+
+function params() {
+  const p = {}; NUM.forEach(k => p[k] = parseFloat($('#' + k).value));
+  p.iqr = $('#iqr').checked; p.verbose = $('#verbose').checked; return p;
+}
+function setDefaults() {
+  const d = info.defaults;
+  NUM.forEach(k => $('#' + k).value = d[k]);
+  $('#iqr').checked = d.iqr; $('#verbose').checked = d.verbose;
+  syncSliders(); update();
+}
+function syncSliders() {
+  $('#dminR').value = $('#dmin').value; $('#dmaxR').value = $('#dmax').value;
+  $('#minwR').value = Math.log10(+$('#minw').value || 1e-4); $('#maxwR').value = Math.log10(+$('#maxw').value || 1e-4);
+}
+function wireRange(rid, nid, log) {
+  $(rid).addEventListener('input', () => { const v = +$(rid).value; $(nid).value = log ? +(10 ** v).toPrecision(3) : v; update(); });
+  $(nid).addEventListener('input', () => { syncSliders(); update(); });
+}
+function command(p) {
+  const base = info.id, out = `<run dir>`;
+  return `transientx_fil ${p.verbose ? '-v ' : ''}-t ${p.threads} ${p.iqr ? '--iqr ' : ''}-l ${p.seglen} --ddplan ${out}/ddplan.txt --overlap ${p.overlap} ` +
+         `--minw ${p.minw} --maxw ${p.maxw} --thre ${p.thre} -o ${out}/${base} -f ${(info.source || '').split('/').pop()} -r ${p.radius} -k ${p.neighbors}`;
+}
+function validate(p) {
+  if (!(p.dmin < p.dmax)) return 'minimum DM must be below maximum DM';
+  if (!(p.minw < p.maxw)) return 'minimum width must be below maximum width';
+  for (const k of NUM) { const [lo, hi] = info.limits[k]; if (!(p[k] >= lo && p[k] <= hi)) return `${k} must be between ${lo} and ${hi}`; }
+  return '';
+}
+function update() {
+  const p = params(), bad = validate(p);
+  $('#cmd').textContent = command(p);
+  $('#go').disabled = !!bad || !info.source || !info.enabled[0];
+  $('#gostat').innerHTML = bad ? `<span class="err">${esc(bad)}</span>` : (!info.enabled[0] ? esc(info.enabled[1]) : info.error ? `<span class="err">${esc(info.error)}</span>` : '');
+  clearTimeout(planTimer);
+  if (!bad && info.source) planTimer = setTimeout(loadPlan, 300);
+}
+async function loadPlan() {
+  const p = params();
+  const q = new URLSearchParams({ night_date: night, dir, dmin: p.dmin, dmax: p.dmax, maxw: p.maxw, snrloss: p.snrloss });
+  try {
+    const j = await getJSON('/api/ddplan?' + q);
+    $('#plan').innerHTML = j.segments.map(s => `<tr><td class="num">${s[0].toFixed(3)}</td><td class="num">${s[1].toFixed(3)}</td><td class="num">${s[2].toFixed(4)}</td><td class="num">${s[3]}</td></tr>`).join('');
+    $('#trials').textContent = `· ${j.trials} DM trials · band ${j.band[0].toFixed(2)}–${j.band[1].toFixed(2)} MHz, Δf ${(j.df * 1e3).toFixed(2)} kHz, Δt ${j.dt_ms.toFixed(4)} ms`;
+    $('#ddtxt').textContent = j.text;
+  } catch (e) { $('#plan').innerHTML = `<tr><td colspan="4" class="err">${esc(e.message)}</td></tr>`; }
+}
+async function launch() {
+  $('#go').disabled = true; $('#gostat').textContent = 'submitting…';
+  try {
+    const r = await fetch('/api/run', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'transientx', night_date: night, dir, params: params() }) });
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    $('#gostat').innerHTML = `${esc(j.state)}${j.note ? ' (' + esc(j.note) + ')' : ''}${j.position ? ' · position ' + j.position : ''}`;
+    loadRuns();
+  } catch (e) { $('#gostat').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  finally { update(); }
+}
+function fig(p, cap) {
+  const u = `/file?p=${encodeURIComponent(p)}`;
+  return `<figure><a href="${u}" target="_blank" rel="noopener"><img loading="lazy" src="${u}" alt="${esc(cap)}"></a><figcaption>${esc(cap)}</figcaption></figure>`;
+}
+async function loadRuns() {
+  clearTimeout(timer);
+  let runs = [];
+  try { runs = await getJSON(`/api/tx/runs?night_date=${encodeURIComponent(night)}&dir=${encodeURIComponent(dir)}`); }
+  catch (e) { $('#runs').innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  $('#runs').innerHTML = runs.map(j => {
+    const o = j.outputs, p = j.params;
+    const top = o.top.map((c, i) => fig(c.path, `#${i + 1} · S/N ${c.snr.toFixed(1)} · DM ${c.dm.toFixed(2)} pc cm⁻³ · width ${c.width.toFixed(2)} ms`)).join('');
+    return `<div class="run">
+      <div><span class="state-${esc(j.state)}">${esc(j.state)}</span>${j.position ? ` (position ${j.position})` : ''}${j.step ? ' · ' + esc(j.step) : ''}
+        <span class="note">· run ${esc(j.hash)} · submitted ${esc((j.created || '').replace('T', ' ').replace('Z', ' UTC'))}${j.finished ? ' · finished ' + esc(j.finished.replace('T', ' ').replace('Z', ' UTC')) : ''}</span></div>
+      <div class="note">DM ${p.dmin}–${p.dmax} · width ${p.minw}–${p.maxw} s · S/N ≥ ${p.thre} · -t ${p.threads} -l ${p.seglen} --overlap ${p.overlap} -r ${p.radius} -k ${p.neighbors}${p.iqr ? ' --iqr' : ''}${p.verbose ? ' -v' : ''} · ${o.n_cands} candidates</div>
+      ${j.log_tail && j.state !== 'done' ? `<pre>${esc(j.log_tail)}</pre>` : ''}
+      ${o.summary.length ? `<h3>Summary</h3><div class="summary">${o.summary.map(s => `<a href="/file?p=${encodeURIComponent(s)}" target="_blank" rel="noopener"><img src="/file?p=${encodeURIComponent(s)}" alt="TransientX summary plot"></a>`).join('')}</div>` : ''}
+      ${top ? `<h3>5 brightest candidates</h3><div class="figs">${top}</div>` : (j.state === 'done' ? '<div class="note">No candidate plots.</div>' : '')}
+    </div>`;
+  }).join('') || '<div class="note">No TransientX runs for this scan yet.</div>';
+  if (runs.some(j => j.state === 'queued' || j.state === 'running')) timer = setTimeout(loadRuns, 15000);
+}
+let psrList = [], psrTimer = null;
+const FIELD_R = 3.0, BEAM_R = 2.59 / 2;      // explorer defaults: 3 deg field (SIMBAD/ATNF search), 2.59 deg beam FWHM
+function renderPsrs() {
+  const p = params(), f = (v, d) => v == null ? '–' : (+v).toFixed(d);
+  $('#psrs').innerHTML = psrList.map(x => {
+    const inDM = x.dm != null && x.dm >= p.dmin && x.dm <= p.dmax;
+    return `<tr><td>${esc(x.psrj)}</td><td>${esc(x.psrb)}</td><td class="num">${x.sep.toFixed(3)}</td><td>${x.sep <= BEAM_R ? '✓' : ''}</td>
+      <td class="num">${f(x.dm, 2)}</td><td>${inDM ? '✓' : ''}</td><td class="num">${x.p0 == null ? '–' : x.p0.toFixed(x.p0 < 0.1 ? 6 : 4)}</td>
+      <td class="num">${f(x.w50_ms, 2)}</td><td class="num">${f(x.w10_ms, 2)}</td></tr>`;
+  }).join('') || '<tr><td colspan="9" class="note">No ATNF pulsars within this radius.</td></tr>';
+  const n = psrList.filter(x => x.dm != null && x.dm >= p.dmin && x.dm <= p.dmax).length;
+  $('#psrnote').textContent = `${psrList.length} pulsar(s) within ${$('#psrr').value}° of the boresight · ${n} with DM inside the search range ${p.dmin}–${p.dmax} · "In beam" = within the ${2 * BEAM_R}° FWHM · W50/W10 from ATNF, blank where not catalogued.`;
+}
+async function loadPsrs() {
+  if (info.ra_deg === '' || info.dec_deg === '') { $('#psrnote').textContent = 'No coordinates for this scan.'; return; }
+  const q = new URLSearchParams({ ra: info.ra_deg, dec: info.dec_deg, r: $('#psrr').value });
+  try { const j = await getJSON('/api/atnf?' + q); psrList = j.pulsars; $('#psrver').textContent = `(psrqpy, ATNF catalogue v${j.version})`; renderPsrs(); }
+  catch (e) { $('#psrnote').innerHTML = `<span class="err">ATNF query failed: ${esc(e.message)}</span>`; }
+}
+function psrRadius(v) { $('#psrr').value = v; $('#psrR').value = v; clearTimeout(psrTimer); psrTimer = setTimeout(loadPsrs, 250); }
+
+(async () => {
+  if (!night || !dir) { $('#scan').innerHTML = '<span class="err">Open this window from a scan in the explorer.</span>'; return; }
+  try { info = await getJSON(`/api/tx/info?night_date=${encodeURIComponent(night)}&dir=${encodeURIComponent(dir)}`); }
+  catch (e) { $('#scan').innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+  document.title = `TransientX · ${info.id}`;
+  $('#scan').textContent = `${info.station} · ${info.id} · night ${info.night_date} · start ${info.utc_start || '?'} UTC · ${info.fil_tobs_s ? (info.fil_tobs_s / 60).toFixed(1) + ' min' : ''} · status ${info.status}${info.bandpass_bug === 'BUGGED' ? ' · bandpass bug: lane-0 _diced file used' : ''}`;
+  $('#src').innerHTML = info.source ? `Input: <code>${esc(info.source)}</code> · ${info.nchans} channels` : `<span class="err">${esc(info.error || 'no input file')}</span>`;
+  $('#cores').textContent = info.ncpu ? `(this machine has ${info.ncpu} cores)` : '';
+  setDefaults();
+  wireRange('#dminR', '#dmin'); wireRange('#dmaxR', '#dmax'); wireRange('#minwR', '#minw', true); wireRange('#maxwR', '#maxw', true);
+  ['thre', 'threads', 'seglen', 'overlap', 'radius', 'neighbors', 'snrloss', 'iqr', 'verbose'].forEach(k => $('#' + k).addEventListener('input', update));
+  $('#go').onclick = launch; $('#reset').onclick = () => { setDefaults(); psrRadius(FIELD_R); };
+  $('#psrR').addEventListener('input', () => psrRadius($('#psrR').value));
+  $('#psrr').addEventListener('input', () => psrRadius($('#psrr').value));
+  ['dmin', 'dmax', 'dminR', 'dmaxR'].forEach(k => $('#' + k).addEventListener('input', () => psrList.length && renderPsrs()));
+  psrRadius(FIELD_R);
+  loadRuns();
+})();
+</script>
+</body>
+</html>

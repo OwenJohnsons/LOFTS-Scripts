@@ -1,0 +1,954 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LOFTS Pointing Explorer</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f7f8fa; --panel: #ffffff; --text: #191919; --muted: #666666; --line: #e2e5ea; --grid: #eceef2;
+  --accent: #257de0; --row-hover: #eef3fb; --chip: #eef1f5; --track: #e9ebef;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --nodata: #a3a3a3; --nonlofts: #8f8f8f;
+  --ok: #1a7f37; --warn: #b35900; --bad: #c62828;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #121212; --panel: #191919; --text: #efefef; --muted: #9c9c9c; --line: #2e2e2e; --grid: #262626;
+    --accent: #338ced; --row-hover: #232a35; --chip: #262626; --track: #2b2b2b;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --nodata: #6e6e6e; --nonlofts: #5e5e5e;
+    --ok: #4cc26b; --warn: #f0a14a; --bad: #ff6b6b;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+header { padding: 14px 18px 10px; border-bottom: 1px solid var(--line); background: var(--panel); }
+h1 { font-size: 17px; margin: 0 0 4px; }
+h2 { font-size: 13px; margin: 0 0 2px; }
+h3 { font-size: 13px; margin: 0 0 8px; }
+.sub, .note { color: var(--muted); font-size: 12px; }
+.stations { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 2px; }
+.station { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 12px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.dot.live { background: var(--ok); } .dot.cached { background: var(--warn); } .dot.offline { background: var(--nodata); }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.controls input[type=search] { width: 220px; }
+input, select, button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+main { padding: 14px 18px 40px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.tile .v { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.tile .k { color: var(--muted); font-size: 12px; }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 10px; margin-top: 10px; }
+@media (max-width: 520px) { .charts { grid-template-columns: 1fr; } }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-width: 0; }
+.card svg { width: 100%; height: auto; display: block; }
+.legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); margin: 6px 0; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+.legend b { color: var(--text); font-weight: 600; }
+svg text { fill: var(--muted); font-size: 11px; font-family: inherit; }
+svg .lab { fill: var(--text); }
+#tip { position: fixed; pointer-events: none; z-index: 50; background: var(--panel); color: var(--text); border: 1px solid var(--line);
+  box-shadow: 0 4px 14px rgba(0,0,0,.18); border-radius: 6px; padding: 6px 8px; font-size: 12px; display: none; max-width: 340px; }
+.jobs { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 10px; margin-top: 10px; }
+.jobs table { border-collapse: collapse; width: 100%; font-size: 12px; }
+.jobs td { padding: 3px 6px 3px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+.jobs td.d { word-break: break-all; color: var(--muted); }
+.jobs { grid-template-columns: 1fr; }
+.jobs th { text-align: left; color: var(--muted); font-weight: 600; padding: 3px 6px 3px 0; border-bottom: 1px solid var(--line); }
+.bar { height: 8px; background: var(--track); border-radius: 4px; overflow: hidden; min-width: 120px; margin: 3px 0; }
+.bar span { display: block; height: 100%; background: var(--s1); border-radius: 4px; }
+.jobs td.prog { min-width: 260px; }
+.res-done { color: var(--ok); font-weight: 600; } .res-failed { color: var(--bad); font-weight: 600; }
+.res-running, .res-queued { color: var(--accent); font-weight: 600; }
+.tablewrap { overflow: auto; max-height: 80vh; margin-top: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+table.main { border-collapse: collapse; width: 100%; white-space: nowrap; }
+table.main th, table.main td { padding: 5px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+table.main th { position: sticky; top: 0; z-index: 2; background: var(--panel); cursor: pointer; user-select: none; font-weight: 600; color: var(--muted); font-size: 12px; }
+table.main th.sorted { color: var(--text); }
+table.main tbody tr.r:hover { background: var(--row-hover); }
+tr.r.stale td { opacity: .72; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+td.pipe { text-align: center; color: var(--muted); }
+td.pipe.y { color: var(--ok); font-weight: 700; }
+.exp { width: 26px; height: 22px; padding: 0; line-height: 1; }
+.st { font-weight: 600; }
+.st.processed { color: var(--ok); }
+.st.processed_voltages_remain { color: var(--accent); }
+.st.unprocessed_real_voltages { color: var(--warn); }
+.st.no_data { color: var(--muted); }
+.bug-BUGGED { color: var(--bad); font-weight: 600; }
+.bug-CLEAN { color: var(--ok); }
+.flags { color: var(--muted); font-size: 11px; white-space: normal; min-width: 160px; }
+tr.detail > td { background: var(--bg); padding: 14px; }
+.section { margin-bottom: 14px; }
+.section > h3 { font-size: 13px; margin: 0 0 6px; }
+.files table, .evid { border-collapse: collapse; width: 100%; font-size: 12px; }
+.files th, .files td, .evid td { padding: 3px 8px 3px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.files th { color: var(--muted); font-weight: 600; }
+.files code, .evid code { font-size: 11px; word-break: break-all; }
+.files td.num { white-space: nowrap; }
+.xgrid { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 900px) { .xgrid { grid-template-columns: 1fr; } }
+.skycol { position: sticky; top: 8px; }
+.objlist.short { max-height: 300px; }
+pre.prestolog { font-size: 11px; max-height: 180px; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px; white-space: pre-wrap; margin: 6px 0 0; }
+.runpresto { font-weight: 600; }
+.runpresto:disabled { opacity: .55; cursor: not-allowed; }
+.pies { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 10px; margin-bottom: 10px; }
+.pie { display: flex; gap: 14px; align-items: center; }
+.pie svg { width: 170px; flex: none; }
+.pie table { border-collapse: collapse; font-size: 12px; width: 100%; }
+.pie td { padding: 2px 6px 2px 0; }
+.pie td.num { text-align: right; white-space: nowrap; }
+.pie i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+.skybox { position: relative; width: 100%; aspect-ratio: 1 / 1; background: #000; border-radius: 6px; overflow: hidden; }
+.skybox img, .skybox svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.skymsg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #ccc; font-size: 12px; padding: 20px; text-align: center; }
+.row-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
+.objlist { max-height: 520px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+.objlist table { border-collapse: collapse; width: 100%; font-size: 12px; }
+.objlist th, .objlist td { padding: 3px 6px; border-bottom: 1px solid var(--line); text-align: left; }
+.objlist th { position: sticky; top: 0; background: var(--panel); color: var(--muted); }
+.objlist tr:hover { background: var(--row-hover); cursor: pointer; }
+.plots { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 8px; }
+.plots figure { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px; }
+.plots img { width: 100%; height: auto; display: block; border-radius: 4px; background: #fff; }
+.plots figcaption { font-size: 11px; color: var(--muted); margin-top: 4px; word-break: break-all; }
+a { color: var(--accent); }
+.err { color: var(--bad); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>LOFTS Pointing Explorer</h1>
+  <div class="stations" id="stations"></div>
+  <div class="sub" id="sub">Loading…</div>
+  <div class="controls">
+    <input type="search" id="q" placeholder="Filter: id, date, flag…" aria-label="Text filter">
+    <select id="fStation" aria-label="Station"><option value="">All stations</option></select>
+    <select id="fKind" aria-label="Kind"><option value="">All kinds</option><option>survey</option><option>other</option></select>
+    <select id="fStatus" aria-label="Status"><option value="">All statuses</option></select>
+    <select id="fBug" aria-label="Bandpass bug"><option value="">Any bandpass bug</option></select>
+    <select id="fPipe" aria-label="Pipeline"><option value="">Any pipeline state</option></select>
+    <select id="fBoth" aria-label="Seen by both stations"><option value="">Any station overlap</option><option value="y">seen by both stations</option><option value="n">one station only</option></select>
+    <label><input type="checkbox" id="fPlots"> has plots</label>
+    <label><input type="checkbox" id="fCoords"> has coordinates</label>
+    <button id="reload" title="Fetch the latest data from every station now">Refresh now</button>
+  </div>
+</header>
+<main>
+  <section aria-label="Progress summary">
+    <div class="pies" id="pies"></div>
+    <div class="tiles" id="tiles"></div>
+    <div class="charts">
+      <div class="card">
+        <h2>Sky coverage, galactic coordinates</h2>
+        <div class="note">Hammer–Aitoff, l = 0 at centre and increasing to the left. One dot per scan boresight; click a dot to open its row.</div>
+        <div class="legend" id="mapLegend"></div>
+        <svg id="map" viewBox="0 0 640 340" role="img" aria-label="Map of scan positions in galactic coordinates"></svg>
+      </div>
+      <div class="card">
+        <h2>Bandpass bug, per observing night</h2>
+        <div class="note">Scans with filterbanks whose .0002 product was checked for lane duplication.</div>
+        <div class="legend" id="bugLegend"></div>
+        <svg id="bug" viewBox="0 0 640 300" role="img" aria-label="Stacked columns of clean and bugged scans per night"></svg>
+      </div>
+      <div class="card">
+        <h2>Science pipelines: scans with outputs found</h2>
+        <div class="note" id="pipeNote"></div>
+        <div class="legend"><span><i style="background:var(--s1)"></i>outputs found</span><span><i style="background:var(--track)"></i>no outputs found</span></div>
+        <svg id="pipe" viewBox="0 0 640 230" role="img" aria-label="Bar chart of pipeline coverage"></svg>
+      </div>
+    </div>
+  </section>
+  <section aria-label="Active jobs" style="margin-top:16px">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <h2 style="font-size:15px;margin:0">Active jobs</h2>
+      <button id="histBtn" aria-expanded="false" aria-controls="history">Job history</button>
+    </div>
+    <div class="note">Every pipeline stage currently running on each connected station. Refreshes every 20 s.</div>
+    <div class="jobs" id="jobs"></div>
+    <div class="card" id="history" hidden style="margin-top:10px">
+      <div class="row-controls">
+        <h2 style="margin:0 8px 0 0">Job history</h2>
+        <select id="hType" aria-label="Job type"><option value="">All job types</option></select>
+        <select id="hResult" aria-label="Result"><option value="">Any result</option></select>
+        <input type="search" id="hQ" placeholder="Filter: target, detail…" aria-label="Filter history">
+        <button id="hReload">Refresh</button>
+        <span class="note" id="hNote"></span>
+      </div>
+      <div class="objlist" style="max-height:480px"><table><thead><tr><th>Started (UTC)</th><th>Finished</th><th>Station</th><th>Job</th><th>Target</th><th>Result</th><th>Detail</th><th>Log</th></tr></thead><tbody id="hBody"></tbody></table></div>
+      <div class="note" style="margin-top:6px">Rebuilt from the files on each station: PRESTO queue, filterbank-generation logs (logs/filgen), dicing and plot logs. Filterbank-generation results: "failed" = FATAL/"Failed to"/traceback in the log or a non-zero exit; "done" = raw files cleaned or plots uploaded; otherwise the log does not say.</div>
+    </div>
+  </section>
+  <div class="tablewrap">
+    <table class="main">
+      <thead><tr id="thead"></tr></thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+</main>
+<div id="tip"></div>
+<script>
+const PIPES = [['bliss', 'BLISS'], ['spandak', 'SPANDAK'], ['blipss', 'BLIPSS'], ['transientx', 'transientX'], ['presto', 'PRESTO'], ['turboseti', 'turboSETI']];
+const PIPE_SRC = {
+  bliss: 'files named *bliss* or *.hits in the scan folder',
+  spandak: 'files named *spandak* in the scan folder',
+  blipss: 'BLIPSS candidate CSV <ID>.rawspec.0002_cands.csv (IE: /datax2/oto/blipss_output/CSV_IRL), matched by ID',
+  transientx: '*.cands in the scan folder or a subfolder',
+  presto: '*rfifind.mask, *.pfd, *_ACCEL_*, *.singlepulse in the scan folder or a subfolder',
+  turboseti: '*.bary.*.dat in the scan folder, or /datax2/oto/split_filterbanks/<date>/<ID>/*.dat'
+};
+const COLS = [
+  ['', null],
+  ['Station', 'station'], ['Night', 'night_date'], ['ID', 'id'], ['Kind', 'kind'], ['UTC start', 'utc_start'],
+  ['Status', 'status'], ['Both stations', 'both'], ['Lanes', 'lanes_present'], ['Products', 'fil_products'], ['t_obs (min)', 'tobs_min', 'num'],
+  ['fch1 (MHz)', 'fch1_mhz', 'num'], ['Δf (kHz)', 'fres_khz', 'num'], ['Bandpass bug', 'bandpass_bug'], ['Diced', 'diced'],
+  ['RA (°)', 'ra_deg', 'num'], ['Dec (°)', 'dec_deg', 'num'], ['l (°)', 'l_deg', 'num'], ['b (°)', 'b_deg', 'num'],
+  ...PIPES.map(([k, lab]) => [lab, 'p_' + k, 'pipe']),
+  ['Plots', 'nplots', 'num'], ['Flags', 'flags']
+];
+const STATUS = [
+  ['processed', 'processed', '--s1'],
+  ['processed_voltages_remain', 'processed, voltages still on disk', '--s3'],
+  ['unprocessed_real_voltages', 'voltages not yet processed', '--s2'],
+  ['no_data', 'no data', '--nodata']
+];
+const GROUP_COLORS = { pulsar: '#ff4fd8', radio: '#33e0ff', planet: '#ffa630', galaxy: '#fff06a', other: '#d9d9d9' };
+const SEARCH_R = 3.0, FOV = 6.6, IMG = 800, POLL_MS = 60000;
+// station name -> {base, mode: live|cached|offline, asof, rows, jobs, error}
+const stations = {};
+let selfStation = '', peerUrls = [], rows = [], sortKey = 'night_date', sortDir = 1;
+const open = new Set(), detailCache = new Map();
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const keyOf = r => `${r.station}|${r.night_date}|${r.id}|${r.utc_start}`;
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const fmt = n => n.toLocaleString('en-GB');
+const gb = b => b >= 1e12 ? (b / 1e12).toFixed(2) + ' TB' : (b / 1e9).toFixed(1) + ' GB';
+const hhmm = iso => iso ? iso.replace('T', ' ').replace(/:\d\dZ?$/, '') + ' UTC' : '?';
+
+async function getJSON(url, ms = 8000, opts = {}) {
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
+  try { const r = await fetch(url, Object.assign({ signal: ctl.signal }, opts)); if (!r.ok) throw new Error(`${r.status}`); return await r.json(); }
+  finally { clearTimeout(t); }
+}
+
+// ---------- coordinates ----------
+const D2R = Math.PI / 180;
+function galactic(ra, dec) {
+  const a = ra * D2R, d = dec * D2R;
+  const x = Math.cos(d) * Math.cos(a), y = Math.cos(d) * Math.sin(a), z = Math.sin(d);
+  const R = [[-0.0548755604, -0.8734370902, -0.4838350155], [0.4941094279, -0.4448296300, 0.7469822445], [-0.8676661490, -0.1980763734, 0.4559837762]];
+  const g = R.map(r => r[0] * x + r[1] * y + r[2] * z);
+  let l = Math.atan2(g[1], g[0]) / D2R; if (l < 0) l += 360;
+  return [l, Math.asin(Math.max(-1, Math.min(1, g[2]))) / D2R];
+}
+function hammer(l, b) {
+  let lam = l > 180 ? l - 360 : l; lam = -lam * D2R; const ph = b * D2R;
+  const den = Math.sqrt(1 + Math.cos(ph) * Math.cos(lam / 2));
+  return [2 * Math.SQRT2 * Math.cos(ph) * Math.sin(lam / 2) / den, Math.SQRT2 * Math.sin(ph) / den];
+}
+
+// ---------- loading: this station live, peers live or from cache ----------
+async function loadSelf() {
+  const site = await getJSON('/api/site');
+  selfStation = site.station; peerUrls = site.peers || [];
+  const s = stations[selfStation] = stations[selfStation] || { base: '' };
+  try {
+    const p = await getJSON('/api/rows', 30000);
+    Object.assign(s, { mode: 'live', asof: p.generated_utc, rows: p.rows, disk: p.disk_usage || [], presto: !!p.presto_enabled, flags: p.run_flags || {}, error: null });
+  } catch (e) {
+    Object.assign(s, { mode: s.rows ? 'live' : 'offline', error: site.error || (site.scanning ? 'first scan still running' : e.message) });
+  }
+}
+
+async function loadPeers() {
+  const seen = new Set();
+  for (const base of peerUrls) {
+    if (base === location.origin) continue;
+    try {
+      const site = await getJSON(base + '/api/site', 5000);
+      const p = await getJSON(base + '/api/rows', 30000);
+      stations[site.station] = Object.assign(stations[site.station] || {}, { base, mode: 'live', asof: p.generated_utc, rows: p.rows, disk: p.disk_usage || [], presto: !!p.presto_enabled, flags: p.run_flags || {}, error: null });
+      seen.add(site.station);
+      // keep a copy on this station's server for viewers who are not connected to the peer
+      fetch('/api/peer-cache', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ station: site.station, generated_utc: p.generated_utc, rows: p.rows, disk_usage: p.disk_usage || [] }) }).catch(() => {});
+    } catch (e) { /* peer not reachable through this browser */ }
+  }
+  for (const [name, s] of Object.entries(stations)) if (name !== selfStation && s.mode === 'live' && !seen.has(name)) { s.mode = 'offline'; s.base = null; }
+  let cachedList = [];
+  try { cachedList = await getJSON('/api/peer-cache'); } catch (e) {}
+  for (const st of cachedList) {
+    if (seen.has(st) || st === selfStation) continue;
+    try {
+      const c = await getJSON('/api/peer-cache?station=' + encodeURIComponent(st), 30000);
+      stations[st] = Object.assign(stations[st] || {}, { base: null, mode: 'cached', asof: c.generated_utc, cachedAt: c.cached_utc, rows: c.rows, disk: c.disk_usage || [], presto: false, error: null });
+    } catch (e) {}
+  }
+}
+
+async function pollPeers() {
+  // cheap check each minute: re-fetch a peer's rows only if it rescanned, (re)appeared or disappeared
+  let need = false;
+  for (const base of peerUrls) {
+    if (base === location.origin) continue;
+    try {
+      const site = await getJSON(base + '/api/site', 4000);
+      const s = stations[site.station];
+      if (!s || s.mode !== 'live' || s.asof !== site.generated_utc) need = true;
+    } catch (e) {
+      if (Object.values(stations).some(x => x.base === base && x.mode === 'live')) need = true;
+    }
+  }
+  if (need) await loadPeers();
+}
+
+async function loadJobs() {
+  for (const [name, s] of Object.entries(stations)) {
+    if (s.mode !== 'live') { s.jobs = null; continue; }
+    try { s.jobs = await getJSON((s.base || '') + '/api/jobs', 8000); } catch (e) { s.jobs = null; }
+  }
+}
+
+function rebuildRows() {
+  rows = [];
+  for (const [name, s] of Object.entries(stations)) {
+    (s.rows || []).forEach(r0 => {
+      const r = Object.assign({}, r0);
+      r._base = s.base; r._mode = s.mode; r._presto = !!s.presto && s.mode === 'live'; r._flags = s.mode === 'live' ? (s.flags || {}) : {};
+      r.tobs_min = r.fil_tobs_s ? (parseFloat(r.fil_tobs_s) / 60).toFixed(1) : '';
+      r.nplots = (r.plots || []).length + (r.spectrum_plot ? 1 : 0);
+      if (r.ra_deg !== '' && r.dec_deg !== '') { const [l, b] = galactic(+r.ra_deg, +r.dec_deg); r.l_deg = l.toFixed(2); r.b_deg = b.toFixed(2); }
+      else { r.l_deg = ''; r.b_deg = ''; }
+      r.pipelines = r.pipelines || {};
+      PIPES.forEach(([k]) => r['p_' + k] = r.pipelines[k] ? 'yes' : '');
+      r._sig = JSON.stringify(r0);
+      rows.push(r);
+    });
+  }
+  // pair scans across stations: same night + id, starts within 30 min (or a start time missing)
+  const byKey = {};
+  rows.forEach(r => (byKey[r.night_date + '|' + r.id] = byKey[r.night_date + '|' + r.id] || []).push(r));
+  rows.forEach(r => {
+    const t = r.utc_start ? Date.parse(r.utc_start + 'Z') : null;
+    const others = (byKey[r.night_date + '|' + r.id] || []).filter(o => o.station !== r.station &&
+      (t === null || !o.utc_start || Math.abs(Date.parse(o.utc_start + 'Z') - t) <= 1800e3));
+    r.both = others.length ? 'yes' : '';
+    r._pairs = others.map(o => o.station);
+  });
+}
+
+async function refresh(full) {
+  try {
+    await loadSelf();
+    if (full) await loadPeers(); else await pollPeers();
+    await loadJobs();
+  } catch (e) { $('#sub').innerHTML = `<span class="err">Failed to load: ${esc(e.message)}</span>`; }
+  rebuildRows(); fillFilters(); render(); renderStations(); renderJobs(); renderDisks();
+}
+
+function renderStations() {
+  $('#stations').innerHTML = Object.entries(stations).sort().map(([name, s]) => {
+    const what = s.mode === 'live' ? `live · scanned ${hhmm(s.asof)}` :
+      s.mode === 'cached' ? `not connected · showing copy of ${hhmm(s.asof)}` : `offline${s.error ? ' · ' + esc(s.error) : ''}`;
+    return `<span class="station"><span class="dot ${s.mode}"></span><b>${esc(name)}</b> ${what} · ${(s.rows || []).length} scans</span>`;
+  }).join('');
+  const missing = peerUrls.length && Object.keys(stations).length < 2 ?
+    ` Other station not connected and no cached copy yet: open the tunnel to it (e.g. ${esc(peerUrls[0])}) and reload once.` : '';
+  $('#sub').textContent = `Updates every minute; each station rescans its disks every few minutes. Click ▸ on a row for files, pipeline outputs and SIMBAD.${missing}`;
+}
+
+function ago(iso) {
+  if (!iso) return '';
+  const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  return h ? `${h} h ${m} min` : `${m} min`;
+}
+function fmtEt(et) {
+  if (!et) return '';
+  const [d, hms] = et.includes('-') ? et.split('-') : [0, et];
+  const p = hms.split(':').map(Number); while (p.length < 3) p.unshift(0);
+  const h = +d * 24 + p[0];
+  return h ? `${h} h ${p[1]} min` : `${p[1]} min ${p[2]} s`;
+}
+function renderJobs() {
+  $('#jobs').innerHTML = Object.entries(stations).sort().map(([name, s]) => {
+    if (!s.jobs) return `<div class="card"><h2>${esc(name)}</h2><div class="note">${s.mode === 'live' ? 'Could not read job status.' : 'Not connected, so its active jobs cannot be shown.'}</div></div>`;
+    const j = s.jobs, act = j.active || [];
+    const rowsH = act.map(a => `<tr>
+        <td><b>${esc(a.job)}</b></td><td class="d">${esc(a.target)}</td>
+        <td class="prog">${a.progress == null ? '' : `<div class="bar" role="progressbar" aria-valuenow="${Math.round(a.progress * 100)}" aria-valuemin="0" aria-valuemax="100"><span style="width:${(100 * a.progress).toFixed(1)}%"></span></div>`}
+          <span class="note">${a.progress == null ? '' : (100 * a.progress).toFixed(0) + '% · '}${esc(a.text)}</span></td>
+        <td>${esc(a.elapsed ? fmtEt(a.elapsed) : ago(a.started))}</td></tr>`).join('');
+    const table = act.length ? `<table><tr><th>Job</th><th>Target</th><th>Progress</th><th>Running for</th></tr>${rowsH}</table>` : '<div class="note">Nothing running.</div>';
+    const pq = j.presto_queue;
+    const pql = pq && pq.queued.length ? `PRESTO folds waiting: ${pq.queued.join(', ')}` : '';
+    const disks = j.disks.map(d => `${esc(d.path)} ${d.free_tb} TB free (${d.used_pct}% used)`).join(' · ');
+    return `<div class="card"><h2>${esc(name)} <span class="note">· ${act.length} active · checked ${hhmm(j.utc)}</span></h2>${table}<div class="note" style="margin-top:6px">${pql ? esc(pql) + '<br>' : ''}${disks}${pq ? ` · PRESTO folds so far: ${pq.done} done, ${pq.failed} failed` : ''}</div></div>`;
+  }).join('');
+}
+
+const DISK_CATS = [['LOFTS survey voltages', '--s1'], ['Other-target voltages', '--s2'], ['Filterbanks', '--s3'], ['Bugged originals', '--s4'],
+  ['Diced (lane 0)', '--s5'], ['Processing intermediates', '--s6'], ['Other LOFTS files', '--s7'], ['Non-LOFTS data', '--nonlofts'], ['Free', '--track']];
+const TB = b => (b / 1e12).toFixed(b >= 1e13 ? 1 : 2) + ' TB';
+function arcPath(cx, cy, r0, r1, a0, a1) {
+  const p = (r, a) => [cx + r * Math.sin(a), cy - r * Math.cos(a)];
+  const large = a1 - a0 > Math.PI ? 1 : 0;
+  const [x0, y0] = p(r1, a0), [x1, y1] = p(r1, a1), [x2, y2] = p(r0, a1), [x3, y3] = p(r0, a0);
+  return `M${x0} ${y0}A${r1} ${r1} 0 ${large} 1 ${x1} ${y1}L${x2} ${y2}A${r0} ${r0} 0 ${large} 0 ${x3} ${y3}Z`;
+}
+function renderDisks() {
+  const cards = [];
+  Object.entries(stations).sort().forEach(([name, s]) => (s.disk || []).forEach((d, di) => {
+    const vals = DISK_CATS.map(([k]) => k === 'Non-LOFTS data' ? d.non_lofts : k === 'Free' ? d.free : (d.categories[k] || 0));
+    const tot = vals.reduce((a, b) => a + b, 0) || 1;
+    let a = 0, arcs = '';
+    vals.forEach((v, i) => {
+      if (v <= 0) return;
+      const da = v / tot * 2 * Math.PI, a1 = Math.min(a + da, a + 2 * Math.PI - 1e-4);
+      arcs += `<path d="${arcPath(85, 85, 50, 82, a, a1)}" fill="${css(DISK_CATS[i][1])}" stroke="${css('--panel')}" stroke-width="2" data-st="${esc(name)}" data-di="${di}" data-ci="${i}"/>`;
+      a += da;
+    });
+    const used = 100 * d.used / (d.used + d.free);
+    arcs += `<text x="85" y="82" text-anchor="middle" class="lab" style="font-size:15px;font-weight:650">${used.toFixed(0)}%</text><text x="85" y="99" text-anchor="middle">used</text>`;
+    const rowsT = DISK_CATS.map(([k, c], i) => vals[i] > 0 ? `<tr><td><i style="background:var(${c})"></i>${k}</td><td class="num">${TB(vals[i])}</td><td class="num">${(100 * vals[i] / tot).toFixed(1)}%</td></tr>` : '').join('');
+    cards.push(`<div class="card"><h2>${esc(name)} ${esc(d.disk)} <span class="note">${TB(d.used + d.free)} · ${TB(d.free)} free${s.mode === 'cached' ? ' · cached ' + hhmm(s.asof) : ''}</span></h2>
+      <div class="pie"><svg viewBox="0 0 170 170" role="img" aria-label="Disk usage breakdown for ${esc(name)} ${esc(d.disk)}">${arcs}</svg><table>${rowsT}</table></div></div>`);
+  }));
+  $('#pies').innerHTML = cards.join('');
+  $('#pies').onmousemove = e => {
+    const t = e.target.closest('path[data-ci]'); if (!t) return hideTip();
+    const d = stations[t.dataset.st].disk[+t.dataset.di], [k] = DISK_CATS[+t.dataset.ci];
+    const v = k === 'Non-LOFTS data' ? d.non_lofts : k === 'Free' ? d.free : d.categories[k];
+    const det = d.detail[k] ? '<br>' + Object.entries(d.detail[k]).map(([n, b]) => `${esc(n)}: ${TB(b)}`).join('<br>') : '';
+    const what = k === 'Non-LOFTS data' ? '<br><span class="note">used space not attributed to LOFTS files</span>' : '';
+    showTip(e, `<b>${k}</b>: ${TB(v)}${det}${what}`);
+  };
+  $('#pies').onmouseleave = hideTip;
+}
+
+function fillFilters() {
+  const fill = (sel, field) => {
+    const cur = sel.value, vals = [...new Set(rows.map(r => r[field]).filter(Boolean))].sort();
+    sel.length = 1; vals.forEach(v => sel.add(new Option(v, v))); sel.value = cur;
+  };
+  fill($('#fStation'), 'station'); fill($('#fStatus'), 'status'); fill($('#fBug'), 'bandpass_bug');
+  const fp = $('#fPipe');
+  if (fp.length === 1) PIPES.forEach(([k, lab]) => { fp.add(new Option(`${lab}: outputs found`, k + ':y')); fp.add(new Option(`${lab}: none found`, k + ':n')); });
+}
+
+function filtered() {
+  const q = $('#q').value.trim().toLowerCase();
+  const st = $('#fStation').value, k = $('#fKind').value, s = $('#fStatus').value, b = $('#fBug').value, both = $('#fBoth').value;
+  const [pk, pv] = ($('#fPipe').value || ':').split(':');
+  return rows.filter(r =>
+    (!st || r.station === st) && (!k || r.kind === k) && (!s || r.status === s) && (!b || r.bandpass_bug === b) &&
+    (!both || (both === 'y') === !!r.both) && (!pk || (pv === 'y') === !!r.pipelines[pk]) &&
+    (!$('#fPlots').checked || r.nplots > 0) && (!$('#fCoords').checked || r.ra_deg !== '') &&
+    (!q || [r.id, r.night_date, r.flags, r.status, r.utc_start, r.station].join(' ').toLowerCase().includes(q)));
+}
+
+// ---------- dashboard ----------
+function tiles(list) {
+  const withFil = list.filter(r => r.fil_products);
+  const hours = withFil.reduce((s, r) => s + (parseFloat(r.fil_tobs_s) || 0), 0) / 3600;
+  const survey = list.filter(r => r.kind === 'survey');
+  const surveyFil = survey.filter(r => r.fil_products);
+  const pending = list.filter(r => r.status === 'unprocessed_real_voltages').length;
+  const bugged = list.filter(r => r.bandpass_bug === 'BUGGED').length, clean = list.filter(r => r.bandpass_bug === 'CLEAN').length;
+  const both = list.filter(r => r.both).length;
+  const t = [
+    [fmt(list.length), 'scans shown'],
+    [fmt(survey.length), `survey scans (${fmt(surveyFil.length)} with filterbanks)`],
+    [hours.toFixed(1), 'hours of filterbank data'],
+    [fmt(withFil.length), 'scans with filterbanks'],
+    [fmt(pending), 'scans with voltages not yet processed'],
+    [`${fmt(bugged)} / ${fmt(clean)}`, 'bandpass bug: bugged / clean scans'],
+    [fmt(both), 'scans also recorded by the other station']
+  ];
+  $('#tiles').innerHTML = t.map(([v, k]) => `<div class="tile"><div class="v">${v}</div><div class="k">${esc(k)}</div></div>`).join('');
+}
+
+function skymap(list) {
+  const W = 640, H = 340, cx = W / 2, cy = H / 2 + 4, sx = (W / 2 - 22) / (2 * Math.SQRT2), sy = (H / 2 - 22) / Math.SQRT2;
+  const P = (l, b) => { const [x, y] = hammer(l, b); return [cx + x * sx, cy - y * sy]; };
+  const line = pts => 'M' + pts.map(p => p.map(v => v.toFixed(1)).join(' ')).join('L');
+  let s = `<ellipse cx="${cx}" cy="${cy}" rx="${2 * Math.SQRT2 * sx}" ry="${Math.SQRT2 * sy}" fill="none" stroke="${css('--line')}" stroke-width="1"/>`;
+  [-60, -30, 30, 60].forEach(b => { const pts = []; for (let l = -179.9; l <= 179.9; l += 2) pts.push(P(l < 0 ? l + 360 : l, b)); s += `<path d="${line(pts)}" fill="none" stroke="${css('--grid')}"/>`; });
+  [60, 120, 240, 300].forEach(l => { const pts = []; for (let b = -90; b <= 90; b += 2) pts.push(P(l, b)); s += `<path d="${line(pts)}" fill="none" stroke="${css('--grid')}"/>`; });
+  { const pts = []; for (let l = -179.9; l <= 179.9; l += 1) pts.push(P(l < 0 ? l + 360 : l, 0)); s += `<path d="${line(pts)}" fill="none" stroke="${css('--muted')}" stroke-width="1.5" stroke-dasharray="5 4"/>`; }
+  s += `<text x="${cx + 4}" y="${cy - 5}">Galactic plane</text>`;
+  [[0, '0°'], [60, '60°'], [120, '120°'], [240, '240°'], [300, '300°']].forEach(([l, t]) => { const [x, y] = P(l, 0); s += `<text x="${x}" y="${y + 13}" text-anchor="middle">${t}</text>`; });
+  [[30, '+30°'], [60, '+60°'], [-30, '−30°'], [-60, '−60°']].forEach(([b, t]) => { const [x, y] = P(0, b); s += `<text x="${x + 3}" y="${y - 2}">${t}</text>`; });
+  const counts = {}, ring = css('--panel');
+  const order = r => STATUS.findIndex(x => x[0] === r.status);
+  list.filter(r => r.l_deg !== '').sort((a, b) => order(b) - order(a)).forEach(r => {
+    const st = STATUS.find(x => x[0] === r.status) || STATUS[3];
+    counts[st[0]] = (counts[st[0]] || 0) + 1;
+    const [x, y] = P(+r.l_deg, +r.b_deg);
+    s += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" fill="${css(st[2])}" stroke="${ring}" stroke-width="2" data-k="${esc(keyOf(r))}"/>`;
+  });
+  $('#map').innerHTML = s;
+  $('#mapLegend').innerHTML = STATUS.map(([k, lab, c]) => `<span><i style="background:var(${c})"></i>${lab} <b>${counts[k] || 0}</b></span>`).join('');
+}
+
+function roundedTop(x, y, w, h, r) {
+  r = Math.min(r, w / 2, h);
+  return `M${x} ${y + h}V${y + r}Q${x} ${y} ${x + r} ${y}H${x + w - r}Q${x + w} ${y} ${x + w} ${y + r}V${y + h}Z`;
+}
+
+function bugchart(list) {
+  const nights = {};
+  list.filter(r => r.bandpass_bug === 'BUGGED' || r.bandpass_bug === 'CLEAN').forEach(r => {
+    const n = nights[r.night_date] = nights[r.night_date] || { CLEAN: 0, BUGGED: 0 }; n[r.bandpass_bug]++;
+  });
+  const keys = Object.keys(nights).sort();
+  const W = 640, H = 300, L = 34, R = 8, T = 10, B = 58;
+  const max = Math.max(1, ...keys.map(k => nights[k].CLEAN + nights[k].BUGGED));
+  const step = Math.max(1, Math.ceil(max / 5)), top = Math.ceil(max / step) * step;
+  const pw = W - L - R, ph = H - T - B, bw = keys.length ? pw / keys.length : pw;
+  const Y = v => T + ph - v / top * ph;
+  let s = '';
+  for (let v = 0; v <= top; v += step) s += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="${css('--grid')}"/><text x="${L - 6}" y="${Y(v) + 4}" text-anchor="end">${v}</text>`;
+  const tot = { CLEAN: 0, BUGGED: 0 };
+  keys.forEach((k, i) => {
+    const n = nights[k], x = L + i * bw + 1, w = Math.max(2, bw - 2);
+    tot.CLEAN += n.CLEAN; tot.BUGGED += n.BUGGED;
+    const yc = Y(n.CLEAN), yb = Y(n.CLEAN + n.BUGGED);
+    if (n.CLEAN) s += n.BUGGED ? `<rect x="${x}" y="${yc}" width="${w}" height="${Y(0) - yc}" fill="${css('--s1')}"/>` : `<path d="${roundedTop(x, yc, w, Y(0) - yc, 4)}" fill="${css('--s1')}"/>`;
+    if (n.BUGGED) s += `<path d="${roundedTop(x, yb, w, Math.max(0, yc - yb - (n.CLEAN ? 2 : 0)), 4)}" fill="${css('--s2')}"/>`;
+    s += `<rect x="${L + i * bw}" y="${T}" width="${bw}" height="${ph + 40}" fill="transparent" data-night="${k}"/>`;
+    s += `<text x="${x + w / 2}" y="${H - B + 12}" text-anchor="end" transform="rotate(-55 ${x + w / 2} ${H - B + 12})">${k.slice(2)}</text>`;
+  });
+  s += `<line x1="${L}" x2="${W - R}" y1="${Y(0)}" y2="${Y(0)}" stroke="${css('--muted')}"/>`;
+  if (!keys.length) s += `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">No checked scans in the current filter</text>`;
+  $('#bug').innerHTML = s; $('#bug')._nights = nights;
+  $('#bugLegend').innerHTML = `<span><i style="background:var(--s1)"></i>clean <b>${tot.CLEAN}</b></span><span><i style="background:var(--s2)"></i>bugged <b>${tot.BUGGED}</b></span>`;
+}
+
+function pipechart(list) {
+  const base = list.filter(r => r.fil_products);
+  const W = 640, L = 86, R = 70, T = 6, rowH = 36, bh = 18;
+  let s = '';
+  PIPES.forEach(([k, lab], i) => {
+    const n = base.filter(r => r.pipelines[k]).length, N = base.length, y = T + i * rowH;
+    const pw = W - L - R, w = N ? n / N * pw : 0, rr = Math.min(4, w);
+    s += `<text x="${L - 8}" y="${y + bh / 2 + 4}" text-anchor="end" class="lab">${lab}</text>`;
+    s += `<rect x="${L}" y="${y}" width="${pw}" height="${bh}" rx="4" fill="${css('--track')}"/>`;
+    if (n) s += `<path d="M${L} ${y}H${L + w - rr}Q${L + w} ${y} ${L + w} ${y + rr}V${y + bh - rr}Q${L + w} ${y + bh} ${L + w - rr} ${y + bh}H${L}Z" fill="${css('--s1')}"/>`;
+    s += `<text x="${L + pw + 8}" y="${y + bh / 2 + 4}" class="lab">${n} / ${N}</text>`;
+    s += `<rect x="0" y="${y - 4}" width="${W}" height="${rowH}" fill="transparent" data-pipe="${k}"/>`;
+  });
+  $('#pipe').innerHTML = s; $('#pipe')._base = base;
+  $('#pipeNote').textContent = `Out of ${base.length} scans with filterbanks in the current filter. "Outputs found" = result files present on that station's disks (hover a bar for where each pipeline was looked for); "none found" does not prove a pipeline was never run elsewhere.`;
+}
+
+// ---------- chart tooltips ----------
+const tip = $('#tip');
+function showTip(e, html) { tip.innerHTML = html; tip.style.display = 'block'; tip.style.left = Math.min(e.clientX + 12, innerWidth - 350) + 'px'; tip.style.top = (e.clientY + 12) + 'px'; }
+function hideTip() { tip.style.display = 'none'; }
+$('#map').addEventListener('mousemove', e => {
+  const c = e.target.closest('circle[data-k]'); if (!c) return hideTip();
+  const r = rows.find(x => keyOf(x) === c.dataset.k); if (!r) return hideTip();
+  showTip(e, `<b>${esc(r.id)}</b> · ${esc(r.station)} · ${esc(r.night_date)}<br>${esc(r.status)}<br>l ${r.l_deg}°, b ${r.b_deg}°<br>RA ${(+r.ra_deg).toFixed(3)}°, Dec ${(+r.dec_deg).toFixed(3)}°`);
+});
+$('#bug').addEventListener('mousemove', e => {
+  const c = e.target.closest('[data-night]'); if (!c) return hideTip();
+  const n = $('#bug')._nights[c.dataset.night];
+  showTip(e, `<b>${c.dataset.night}</b><br>clean ${n.CLEAN}<br>bugged ${n.BUGGED}`);
+});
+$('#pipe').addEventListener('mousemove', e => {
+  const c = e.target.closest('[data-pipe]'); if (!c) return hideTip();
+  const k = c.dataset.pipe, base = $('#pipe')._base, n = base.filter(r => r.pipelines[k]).length;
+  showTip(e, `<b>${PIPES.find(p => p[0] === k)[1]}</b>: ${n} of ${base.length} scans<br><span class="note">Looked for: ${esc(PIPE_SRC[k])}</span>`);
+});
+['#map', '#bug', '#pipe'].forEach(s => $(s).addEventListener('mouseleave', hideTip));
+$('#map').addEventListener('click', e => {
+  const c = e.target.closest('circle[data-k]'); if (!c) return;
+  open.add(c.dataset.k); render();
+  const tr = document.querySelector(`tr.r[data-k="${CSS.escape(c.dataset.k)}"]`); if (tr) tr.scrollIntoView({ block: 'center', behavior: 'smooth' });
+});
+
+// ---------- table ----------
+function render() {
+  const list = filtered();
+  tiles(list); skymap(list); bugchart(list); pipechart(list);
+  $('#thead').innerHTML = COLS.map(([lab, key]) =>
+    `<th data-k="${key == null ? '' : key}" class="${key === sortKey ? 'sorted' : ''}">${lab}${key === sortKey ? (sortDir > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('');
+  const isNum = Object.fromEntries(COLS.filter(c => c[2] === 'num').map(c => [c[1], 1]));
+  list.sort((a, b) => {
+    let x = a[sortKey], y = b[sortKey];
+    if (isNum[sortKey]) { x = x === '' ? -Infinity : +x; y = y === '' ? -Infinity : +y; }
+    return (x > y ? 1 : x < y ? -1 : 0) * sortDir;
+  });
+  $('#tbody').innerHTML = list.map(r => {
+    const k = keyOf(r);
+    const cells = COLS.slice(1).map(([, f, kind]) => {
+      let v = r[f];
+      if (kind === 'pipe') return v ? `<td class="pipe y" title="${esc(r.pipelines[f.slice(2)])}">✓</td>` : `<td class="pipe">–</td>`;
+      if (f === 'status') return `<td class="st ${esc(v)}">${esc(v)}</td>`;
+      if (f === 'both') return v ? `<td class="pipe y" title="also recorded by ${esc(r._pairs.join(', '))}">✓</td>` : `<td class="pipe">–</td>`;
+      if (f === 'bandpass_bug') return `<td class="bug-${esc(v)}">${esc(v)}</td>`;
+      if (f === 'flags') return `<td class="flags">${esc((v || '').replaceAll(';', ', '))}</td>`;
+      if (f === 'station') return `<td title="${r._mode === 'cached' ? 'cached copy: station not connected' : 'live'}">${esc(v)}${r._mode === 'cached' ? ' ⧗' : ''}</td>`;
+      if (f === 'fil_products') v = (v || '').replaceAll(';', ' ');
+      return `<td class="${kind === 'num' ? 'num' : ''}">${esc(v)}</td>`;
+    }).join('');
+    return `<tr class="r${r._mode === 'cached' ? ' stale' : ''}" data-k="${esc(k)}"><td><button class="exp" aria-label="Expand">${open.has(k) ? '▾' : '▸'}</button></td>${cells}</tr>` +
+      (open.has(k) ? `<tr class="detail" data-k="${esc(k)}"></tr>` : '');
+  }).join('');
+  document.querySelectorAll('tr.detail').forEach(tr => {
+    const r = rows.find(x => keyOf(x) === tr.dataset.k); if (!r) return;
+    const c = detailCache.get(tr.dataset.k);
+    if (c && c.sig === r._sig) tr.appendChild(c.td);          // keep the open panel as it was (no reload)
+    else { const td = document.createElement('td'); td.colSpan = COLS.length; tr.appendChild(td); fillDetail(td, r); detailCache.set(tr.dataset.k, { sig: r._sig, td }); }
+  });
+}
+
+// ---------- detail panel: 1 files, 2 pipeline outputs, 3 SIMBAD ----------
+function tanProject(ra, dec, ra0, dec0) {
+  const a = ra * D2R, d = dec * D2R, a0 = ra0 * D2R, d0 = dec0 * D2R;
+  const cosc = Math.sin(d0) * Math.sin(d) + Math.cos(d0) * Math.cos(d) * Math.cos(a - a0);
+  const xi = Math.cos(d) * Math.sin(a - a0) / cosc;
+  const eta = (Math.cos(d0) * Math.sin(d) - Math.sin(d0) * Math.cos(d) * Math.cos(a - a0)) / cosc;
+  return [xi / D2R, eta / D2R, cosc];
+}
+
+function filesHTML(r) {
+  const v = (r.voltage_files || []);
+  const vt = v.length ? `<table><tr><th>Lane</th><th>Voltage file</th><th>Size</th></tr>${v.map(f =>
+      `<tr><td>${f.lane}</td><td><code>${esc(f.path)}</code>${f.broken_symlink ? ' <span class="err">broken symlink, no data</span>' : ''}${f.aliases.length ? `<br><span class="note">also hard-linked as: ${f.aliases.map(a => `<code>${esc(a)}</code>`).join(', ')}</span>` : ''}</td><td class="num">${f.size > 13 ? gb(f.size) : f.size + ' B' + (f.size === 13 ? ' (empty stub)' : '')}</td></tr>`).join('')}</table>` +
+      (r.voltage_header ? `<div class="note">Header: <code>${esc(r.voltage_header)}</code></div>` : '')
+    : '<div class="note">No voltage files on disk for this scan.</div>';
+  const fl = (r.fil_files || []);
+  const ft = fl.length ? `<table><tr><th>Product</th><th>Filterbank file</th><th>Size</th></tr>${fl.map(f =>
+      `<tr><td>${esc(f.product)}${f.variant !== 'original' ? ' · ' + esc(f.variant) : ''}</td><td><code>${esc(f.path)}</code></td><td class="num">${gb(f.size)}</td></tr>`).join('')}</table>`
+    : '<div class="note">No filterbanks for this scan.</div>';
+  const vctl = `<div class="row-controls" style="margin-top:8px"><button class="runpresto runbtn" data-kind="voltage">Generate filterbanks from these voltages</button><span class="runstat" data-kind="voltage"></span></div>
+    <div class="note">Runs LOFTS-Scripts/pipeline/filterbank-gen-lofts.sh on a staged copy of this scan (filterbank-gen-partial.sh if only lanes 0..n-1 exist), exactly as the processing queue does, including its usual Slack bandpass upload. Waits until no other extraction is running, the current processing queue is finished and ≥ 2.5 TB is free.</div>
+    <pre class="prestolog runlog" data-kind="voltage" hidden></pre>`;
+  return `<div class="section files"><h3>1 · Files on ${esc(r.station)}</h3><h3 style="font-weight:600;color:var(--muted);font-size:12px">Voltages</h3>${vt}${vctl}<h3 style="font-weight:600;color:var(--muted);font-size:12px;margin-top:10px">Filterbanks</h3>${ft}</div>`;
+}
+
+function plotsHTML(r) {
+  const base = r._base;
+  const items = (r.plots || []).map(p => ({ p, cap: p.split('/').pop() + (p.includes('/explorer/plots/') ? ' (made by plot_missing.py, stored in explorer/plots)' : '') }));
+  if (r.spectrum_plot) items.push({ p: r.spectrum_plot, cap: `RFI spectrum plot from LOFTS-Scripts (matched by name "${r.id}" only, not by date)` });
+  if (!items.length) return `<div class="note">No PNG plots for this scan yet.</div>`;
+  if (base === null) return `<div class="note">${items.length} plot(s) exist on ${esc(r.station)}; connect to that station to view them.</div>`;
+  return `<div class="plots">${items.map(({ p, cap }) => {
+    const u = `${base}/file?p=${encodeURIComponent(p)}`;
+    return `<figure><a href="${u}" target="_blank" rel="noopener"><img loading="lazy" src="${u}" alt="${esc(cap)}"></a><figcaption>${esc(cap)}</figcaption></figure>`;
+  }).join('')}</div>`;
+}
+
+function fillDetail(td, r) {
+  const hasC = r.ra_deg !== '' && r.dec_deg !== '';
+  const ra = +r.ra_deg, dec = +r.dec_deg;
+  const simbadLink = hasC ? `https://simbad.cds.unistra.fr/simbad/sim-coo?Coord=${ra}+${dec}&Radius=${SEARCH_R}&Radius.unit=deg` : '';
+  const evid = PIPES.map(([k, lab]) => `<tr><td>${lab}</td><td>${r.pipelines[k] ? `✓ <code>${esc(r.pipelines[k])}</code>` : '<span class="note">none found</span>'}</td></tr>`).join('');
+  const sky = hasC ? `<div class="card">
+        <div class="row-controls">
+          <select class="survey" aria-label="Sky survey"><option value="SDSS9">SDSS9 colour</option><option value="DSS2">DSS2 colour</option></select>
+          beam Ø <input class="beam" type="number" step="0.01" min="0.1" max="6" value="2.59" style="width:62px" aria-label="Beam circle diameter in degrees">°
+          <label><input type="checkbox" class="showobj" checked> markers</label>
+        </div>
+        <div class="skybox"><img alt="Sky image around the pointing" class="skyimg"><svg viewBox="0 0 ${IMG} ${IMG}" class="overlay"></svg><div class="skymsg">Loading sky image…</div></div>
+        <div class="legend">
+          <span><i style="background:#4dff88"></i>beam</span><span><i style="background:#bbb"></i>${SEARCH_R}° field</span>
+          <span><i style="background:transparent;border:2px solid #fff;box-sizing:border-box"></i>ATNF pulsar</span>
+          ${Object.entries(GROUP_COLORS).map(([g, c]) => `<span><i style="background:${c}"></i>${g}</span>`).join('')}
+        </div>
+        <div class="note">RA ${ra.toFixed(4)}°, Dec ${dec.toFixed(4)}° (l ${r.l_deg}°, b ${r.b_deg}°). North up, east left; ${FOV}° wide, CDS hips2fits. Use DSS2 where SDSS has no coverage.</div>
+      </div>` : '<div class="card note">No coordinates for this scan.</div>';
+  td.innerHTML = `
+    ${r._mode === 'cached' ? `<div class="note" style="margin-bottom:8px">${esc(r.station)} is not connected: this is its last cached copy.</div>` : ''}
+    <div class="xgrid">
+      <div class="skycol">${sky}</div>
+      <div>
+        ${filesHTML(r)}
+        <div class="section"><h3>2 · Pipeline outputs</h3>
+          <table class="evid">${evid}</table>
+          <div class="row-controls" style="margin-top:8px"><button class="runpresto txopen">Open TransientX window…</button><span class="note txnote"></span></div>
+          <div class="row-controls" style="margin-top:8px"><button class="runpresto runbtn" data-kind="bliss">Run BLISS (turboSETI-study parameters)</button><span class="runstat" data-kind="bliss"></span></div>
+          <div class="note">barycentre_seti -site n → fil2h5 → bliss_find_hits -s 10 -md -4 -MD 4 --nofilter-zero-drift over all coarse channels of the .0000 (lane-0 _diced file for bandpass-bug scans); same thresholds as the earlier turboSETI run (max_drift 4 Hz/s, min_drift 0, SNR 10, 412 coarse channels). Output: hits plot, frequency [MHz] vs drift rate [Hz/s], marker size = SNR.</div>
+          <pre class="prestolog runlog" data-kind="bliss" hidden></pre>
+          <div class="plots runplots" data-kind="bliss"></div>
+          <h3 style="font-weight:600;color:var(--muted);font-size:12px;margin-top:10px">Bandpass / waterfall plots</h3>
+          ${plotsHTML(r)}
+        </div>
+        <div class="section"><h3>3 · SIMBAD objects within ${SEARCH_R}° ${hasC ? `<a href="${simbadLink}" target="_blank" rel="noopener" style="font-weight:normal;font-size:12px">open in SIMBAD ↗</a>` : ''}</h3>
+          ${hasC ? `<div class="row-controls">
+              Types <select class="cat" aria-label="SIMBAD object types">
+                <option value="notable">Notable (pulsars, radio, planets, galaxies)</option>
+                <option value="pulsar">Pulsars</option><option value="radio">Radio sources</option>
+                <option value="planet">Planets</option><option value="galaxy">Galaxies / AGN</option>
+                <option value="all">All types (nearest first)</option>
+              </select>
+              Max <select class="top" aria-label="Maximum objects per type"><option>500</option><option selected>2000</option><option>5000</option></select> per type
+            </div>
+            <div class="simstat note"></div>
+            <div class="objlist short"><table><thead><tr><th>Name</th><th>Type</th><th>Sep (°)</th></tr></thead><tbody class="simbody"></tbody></table></div>` : '<div class="note">No coordinates for this scan.</div>'}
+        </div>
+        <div class="section"><h3>4 · ATNF pulsars within ${SEARCH_R}° <span class="note atnfver" style="font-weight:normal"></span></h3>
+          ${hasC ? `<div class="atnfstat note"></div>
+            <div class="objlist short"><table><thead><tr><th>PSR J</th><th>PSR B</th><th>Sep (°)</th><th>In beam</th><th>P0 (s)</th><th>DM</th></tr></thead><tbody class="atnfbody"></tbody></table></div>
+            <div class="row-controls" style="margin-top:8px"><button class="runpresto prestobtn" disabled>Run PRESTO fold</button><span class="prestostat"></span></div>
+            <div class="note">digifil -b 8 → rfifind → rfifind -zerodm → prepfold (full band, F0 and DM from ATNF at the scan epoch) for every pulsar listed, then .ps → .png. Jobs run one at a time; clicking again never adds a duplicate.</div>
+            <pre class="prestolog" hidden></pre>
+            <div class="plots prestoplots"></div>` : '<div class="note">No coordinates for this scan.</div>'}
+        </div>
+      </div>
+    </div>`;
+  if (!hasC) return;
+  const st = { objs: [], atnf: [], hl: null };
+  const img = td.querySelector('.skyimg'), msg = td.querySelector('.skymsg');
+  const loadSky = () => {
+    msg.style.display = 'flex'; msg.textContent = 'Loading sky image…';
+    img.onload = () => { msg.style.display = 'none'; };
+    img.onerror = () => { msg.textContent = 'Sky image unavailable (survey service error or no network).'; };
+    img.src = `/api/sky?ra=${ra}&dec=${dec}&fov=${FOV}&size=${IMG}&survey=${td.querySelector('.survey').value}`;
+  };
+  const draw = () => drawOverlay(td, ra, dec, st);
+  td.querySelector('.survey').onchange = loadSky;
+  td.querySelector('.beam').oninput = () => { draw(); renderAtnf(); };
+  td.querySelector('.showobj').onchange = draw;
+  const loadSim = async () => {
+    const stat = td.querySelector('.simstat'), body = td.querySelector('.simbody');
+    stat.textContent = 'Querying SIMBAD…'; body.innerHTML = ''; st.objs = []; draw();
+    try {
+      const j = await getJSON(`/api/simbad?ra=${ra}&dec=${dec}&r=${SEARCH_R}&cat=${td.querySelector('.cat').value}&top=${td.querySelector('.top').value}`, 180000);
+      if (j.error) throw new Error(j.error);
+      st.objs = j.objects;
+      const byG = {}; j.objects.forEach(o => byG[o.group] = (byG[o.group] || 0) + 1);
+      stat.innerHTML = `${j.n} objects${j.truncated ? ` (limit reached${j.truncated_groups ? ' for ' + j.truncated_groups.join(', ') : ''}: nearest shown)` : ''} · ` +
+        Object.entries(byG).map(([g, n]) => `${g} ${n}`).join(' · ') + ` · source: ${esc(new URL(j.source).host)}`;
+      body.innerHTML = j.objects.map((o, i) =>
+        `<tr data-i="${i}"><td><a href="https://simbad.cds.unistra.fr/simbad/sim-id?Ident=${encodeURIComponent(o.name)}" target="_blank" rel="noopener">${esc(o.name)}</a></td><td>${esc(o.otype)}</td><td class="num">${o.dist.toFixed(3)}</td></tr>`).join('');
+      body.querySelectorAll('tr').forEach(tr2 => tr2.onmouseenter = () => { st.hl = +tr2.dataset.i; draw(); });
+      body.onmouseleave = () => { st.hl = null; draw(); };
+      draw();
+    } catch (e) { stat.innerHTML = `<span class="err">SIMBAD query failed: ${esc(e.message)}</span>`; }
+  };
+  td.querySelector('.cat').onchange = loadSim;
+  td.querySelector('.top').onchange = loadSim;
+
+  // ---- ATNF pulsars + PRESTO job ----
+  const btn = td.querySelector('.prestobtn'), pstat = td.querySelector('.prestostat'), plog = td.querySelector('.prestolog');
+  const has0001 = (r.fil_files || []).some(f => f.product === '0001' && !/8bit/.test(f.variant));
+  function renderAtnf() {
+    const beamR = (parseFloat(td.querySelector('.beam').value) || 2.59) / 2;
+    td.querySelector('.atnfbody').innerHTML = st.atnf.map(p =>
+      `<tr><td><a href="https://www.atnf.csiro.au/research/pulsar/psrcat/proc_form.php?version=2&JName=JName&startUserDefined=true&pulsar_names=${encodeURIComponent(p.psrj)}&submit_ephemeris=Get+Ephemeris&state=query" target="_blank" rel="noopener">${esc(p.psrj)}</a></td><td>${esc(p.psrb)}</td><td class="num">${p.sep.toFixed(3)}</td><td>${p.sep <= beamR ? '✓' : ''}</td><td class="num">${p.p0 ? p.p0.toFixed(p.p0 < 0.1 ? 5 : 4) : ''}</td><td class="num">${p.dm == null ? '' : p.dm}</td></tr>`).join('') ||
+      `<tr><td colspan="6" class="note">No ATNF pulsars within ${SEARCH_R}°.</td></tr>`;
+  }
+  const loadAtnf = async () => {
+    const stat = td.querySelector('.atnfstat');
+    stat.textContent = 'Querying ATNF catalogue…';
+    try {
+      const j = await getJSON(`/api/atnf?ra=${ra}&dec=${dec}&r=${SEARCH_R}${r.utc_start ? '&utc=' + encodeURIComponent(r.utc_start) : ''}`, 60000);
+      if (j.error) throw new Error(j.error);
+      st.atnf = j.pulsars;
+      td.querySelector('.atnfver').textContent = `(psrqpy, ATNF catalogue v${j.version})`;
+      const inb = j.pulsars.filter(p => p.in_beam).length;
+      stat.textContent = j.pulsars.length ? `${j.pulsars.length} pulsar(s), ${inb} inside the ${j.beam_fwhm}° beam FWHM.` : '';
+      renderAtnf(); draw(); prestoUI(null);
+    } catch (e) { stat.innerHTML = `<span class="err">ATNF query failed: ${esc(e.message)}</span>`; }
+  };
+  let pollT = null;
+  function prestoUI(info) {
+    const foldable = st.atnf.filter(p => p.foldable).length;
+    const why = r._base === null ? `${r.station} is not connected` : !r._presto ? `PRESTO runs are disabled on ${r.station}` :
+      !has0001 ? 'no .0001 filterbank for this scan' : !foldable ? 'no ATNF pulsars with F0 and DM in the field' : '';
+    const j = info && info.job;
+    btn.textContent = `Run PRESTO fold (${foldable} pulsar${foldable === 1 ? '' : 's'})`;
+    btn.disabled = !!why || (j && ['queued', 'running', 'done'].includes(j.state));
+    let t = why ? `<span class="note">${esc(why)}</span>` : '';
+    if (j) {
+      const when = j.state === 'done' || j.state === 'failed' ? ` ${hhmm(j.finished)}` : '';
+      t = `<b>${esc(j.state)}</b>${j.state === 'queued' && j.position ? ` (position ${j.position})` : ''}${j.state === 'running' ? ': ' + esc(j.step) : ''}${when}` +
+        `${j.note ? ` <span class="note">(${esc(j.note)})</span>` : ''} <span class="note">· ${j.pulsars.length} pulsar(s) · ${esc(j.src.split('/').pop())}${j.ignorechan ? ' · lane 0 only' : ''}</span>`;
+      if (j.state === 'failed') btn.disabled = !!why, btn.textContent = 'Retry PRESTO fold';
+      plog.hidden = !j.log_tail; plog.textContent = j.log_tail || '';
+    }
+    pstat.innerHTML = ' ' + t;
+    const outs = (info && info.outputs) || [];
+    td.querySelector('.prestoplots').innerHTML = outs.map(p => {
+      const u = `${r._base}/file?p=${encodeURIComponent(p)}`, cap = p.split('/').pop();
+      return `<figure><a href="${u}" target="_blank" rel="noopener"><img loading="lazy" src="${u}" alt="${esc(cap)}"></a><figcaption>${esc(cap)}</figcaption></figure>`;
+    }).join('');
+    clearTimeout(pollT);
+    if (j && (j.state === 'queued' || j.state === 'running')) pollT = setTimeout(pollPresto, 15000);
+  }
+  async function pollPresto() {
+    if (!td.isConnected || r._base === null) return;
+    try { prestoUI(await getJSON(`${r._base}/api/presto?night_date=${encodeURIComponent(r.night_date)}&dir=${encodeURIComponent(r.dir)}`, 10000)); } catch (e) {}
+  }
+  btn.onclick = async () => {
+    btn.disabled = true; pstat.innerHTML = ' submitting…';
+    try {
+      const res = await fetch(`${r._base}/api/presto`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ night_date: r.night_date, dir: r.dir }) });
+      const j = await res.json();
+      if (j.error) { pstat.innerHTML = ` <span class="err">${esc(j.error)}</span>`; btn.disabled = false; return; }
+      await pollPresto();
+    } catch (e) { pstat.innerHTML = ` <span class="err">${esc(e.message)}</span>`; btn.disabled = false; }
+  };
+  loadSky(); draw(); loadSim(); loadAtnf().then(pollPresto);
+  { const b = td.querySelector('.txopen'), n = td.querySelector('.txnote');
+    const has1 = (r.fil_files || []).some(f => f.product === '0001' && ['original', 'diced', 'partial'].includes(f.variant));
+    const fl = (r._flags || {}).transientx;
+    const why = r._base === null ? `${r.station} is not connected` : (fl && !fl[0]) ? fl[1] : !has1 ? 'no .0001 filterbank' : '';
+    b.disabled = !!why; n.textContent = why ? ' ' + why : ' set parameters, see the DM plan, launch and view results in a new window';
+    b.onclick = () => window.open(`${r._base}/transientx?night_date=${encodeURIComponent(r.night_date)}&dir=${encodeURIComponent(r.dir)}`, '_blank', 'noopener'); }
+  setupRunner(td, r, 'voltage', () => r.status !== 'unprocessed_real_voltages' ? 'no unprocessed voltages for this scan' :
+    /in_progress/.test(r.flags) ? 'this scan is being processed now' : '');
+  setupRunner(td, r, 'bliss', () => (r.fil_files || []).some(f => f.product === '0000' && ['original', 'diced'].includes(f.variant)) ? '' : 'no usable .0000 filterbank');
+}
+
+// generic Run button: POST {base}/api/run {kind}, poll GET {base}/api/run?kind=... while queued/running
+function setupRunner(td, r, kind, localCheck) {
+  const btn = td.querySelector(`.runbtn[data-kind="${kind}"]`); if (!btn) return;
+  const stat = td.querySelector(`.runstat[data-kind="${kind}"]`), log = td.querySelector(`.runlog[data-kind="${kind}"]`),
+        plots = td.querySelector(`.runplots[data-kind="${kind}"]`);
+  const label = btn.textContent;
+  let timer = null;
+  const url = () => `${r._base}/api/run?kind=${kind}&night_date=${encodeURIComponent(r.night_date)}&dir=${encodeURIComponent(r.dir)}`;
+  function ui(info) {
+    const flag = (r._flags || {})[kind];
+    const why = r._base === null ? `${r.station} is not connected` : (flag && !flag[0]) ? flag[1] : (info && info.enabled === false) ? info.reason : localCheck();
+    const j = info && info.job;
+    btn.textContent = j && j.state === 'failed' ? 'Retry' : label;
+    btn.disabled = !!why || (j && ['queued', 'running', 'done'].includes(j.state));
+    let t = why ? ` <span class="note">${esc(why)}</span>` : '';
+    if (j) {
+      t = ` <b class="res-${esc(j.state)}">${esc(j.state)}</b>${j.state === 'queued' && j.position ? ` (position ${j.position})` : ''}` +
+          `${j.step ? ': ' + esc(j.step) : ''}${j.finished ? ' · ' + hhmm(j.finished) : ''}${j.note ? ` <span class="note">(${esc(j.note)})</span>` : ''}` +
+          `${j.detail ? `<br><span class="note">${esc(j.detail)}</span>` : ''}`;
+      log.hidden = !j.log_tail; log.textContent = j.log_tail || '';
+    }
+    stat.innerHTML = t;
+    if (plots) plots.innerHTML = ((info && info.outputs) || []).map(p => {
+      const u = `${r._base}/file?p=${encodeURIComponent(p)}`, cap = p.split('/').pop();
+      return `<figure><a href="${u}" target="_blank" rel="noopener"><img loading="lazy" src="${u}" alt="${esc(cap)}"></a><figcaption>${esc(cap)}</figcaption></figure>`;
+    }).join('');
+    clearTimeout(timer);
+    if (j && (j.state === 'queued' || j.state === 'running')) timer = setTimeout(poll, 15000);
+  }
+  async function poll() {
+    if (!td.isConnected) return;
+    if (r._base === null) return ui(null);
+    try { ui(await getJSON(url(), 10000)); } catch (e) { ui(null); }
+  }
+  btn.onclick = async () => {
+    btn.disabled = true; stat.innerHTML = ' submitting…';
+    try {
+      const res = await fetch(`${r._base}/api/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind, night_date: r.night_date, dir: r.dir }) });
+      const j = await res.json();
+      if (j.error) { stat.innerHTML = ` <span class="err">${esc(j.error)}</span>`; btn.disabled = false; return; }
+      await poll();
+    } catch (e) { stat.innerHTML = ` <span class="err">${esc(e.message)}</span>`; btn.disabled = false; }
+  };
+  poll();
+}
+
+function drawOverlay(td, ra0, dec0, st) {
+  const svg = td.querySelector('.overlay');
+  if (!svg) return;
+  const cdelt = FOV / IMG, c = IMG / 2;
+  const rpx = r => Math.tan(r * D2R) / D2R / cdelt;
+  const beamD = parseFloat(td.querySelector('.beam').value) || 2.59;
+  const at = (ra, dec) => { const [xi, eta, cosc] = tanProject(ra, dec, ra0, dec0); return cosc <= 0 ? null : [c - xi / cdelt, c - eta / cdelt]; };
+  let s = `<circle cx="${c}" cy="${c}" r="${rpx(SEARCH_R)}" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="1.5" stroke-dasharray="6 6"/>` +
+          `<circle cx="${c}" cy="${c}" r="${rpx(beamD / 2)}" fill="none" stroke="#4dff88" stroke-width="2.5"/>` +
+          `<path d="M${c - 10} ${c}H${c + 10}M${c} ${c - 10}V${c + 10}" stroke="#4dff88" stroke-width="2"/>`;
+  if (td.querySelector('.showobj').checked) {
+    st.objs.forEach((o, i) => {
+      const p = at(o.ra, o.dec); if (!p) return;
+      const [x, y] = p;
+      if (x < -5 || y < -5 || x > IMG + 5 || y > IMG + 5) return;
+      const big = o.group !== 'other', hl = st.hl === i;
+      s += `<circle data-i="${i}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${hl ? 9 : big ? 4.5 : 2.5}" fill="${hl ? 'none' : GROUP_COLORS[o.group]}" stroke="${hl ? '#fff' : '#000'}" stroke-width="${hl ? 3 : .8}" fill-opacity=".9" style="cursor:pointer"/>`;
+    });
+    st.atnf.forEach((pz, i) => {
+      const p = at(pz.ra, pz.dec); if (!p) return;
+      const [x, y] = p;
+      s += `<circle data-a="${i}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="11" fill="none" stroke="#000" stroke-width="5" opacity=".6"/>` +
+           `<circle data-a="${i}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="11" fill="none" stroke="#fff" stroke-width="2.5" style="cursor:pointer"/>` +
+           `<text x="${(x + 15).toFixed(1)}" y="${(y + 5).toFixed(1)}" style="fill:#fff;font-size:22px;font-weight:600;paint-order:stroke;stroke:#000;stroke-width:4px">${esc(pz.psrb || pz.psrj)}</text>`;
+    });
+  }
+  svg.innerHTML = s;
+  svg.onmousemove = e => {
+    const t = e.target.closest('circle[data-i]'), a = e.target.closest('circle[data-a]');
+    if (a) { const p = st.atnf[+a.dataset.a]; return showTip(e, `<b>PSR ${esc(p.psrj)}</b>${p.psrb ? ' (' + esc(p.psrb) + ')' : ''} · ATNF<br>sep ${p.sep.toFixed(3)}° · P0 ${p.p0 ? p.p0.toFixed(5) : '?'} s · DM ${p.dm == null ? '?' : p.dm}`); }
+    if (!t) return hideTip();
+    const o = st.objs[+t.dataset.i];
+    showTip(e, `<b>${esc(o.name)}</b> · ${esc(o.otype)} · ${o.dist.toFixed(3)}°`);
+  };
+  svg.onmouseleave = hideTip;
+  svg.onclick = e => {
+    const t = e.target.closest('circle[data-i]');
+    if (t) window.open(`https://simbad.cds.unistra.fr/simbad/sim-id?Ident=${encodeURIComponent(st.objs[+t.dataset.i].name)}`, '_blank', 'noopener');
+  };
+}
+
+// ---------- job history ----------
+let hist = [];
+async function loadHistory() {
+  $('#hNote').textContent = 'loading…'; hist = []; const notes = [];
+  for (const [name, s] of Object.entries(stations).sort()) {
+    if (s.mode !== 'live') { notes.push(`${name} not connected`); continue; }
+    try { (await getJSON((s.base || '') + '/api/history', 30000)).forEach(h => hist.push(Object.assign(h, { _base: s.base || '' }))); }
+    catch (e) { notes.push(`${name}: ${e.message}`); }
+  }
+  hist.sort((a, b) => (b.started || b.finished || '').localeCompare(a.started || a.finished || ''));
+  const fill = (sel, f) => { const cur = sel.value; sel.length = 1; [...new Set(hist.map(h => h[f]))].sort().forEach(v => sel.add(new Option(v, v))); sel.value = cur; };
+  fill($('#hType'), 'type'); fill($('#hResult'), 'result');
+  $('#hNote').textContent = `${hist.length} jobs${notes.length ? ' · ' + notes.join(', ') : ''}`;
+  renderHistory();
+}
+function renderHistory() {
+  const t = $('#hType').value, r = $('#hResult').value, q = $('#hQ').value.trim().toLowerCase();
+  const list = hist.filter(h => (!t || h.type === t) && (!r || h.result === r) && (!q || (h.target + ' ' + h.detail).toLowerCase().includes(q)));
+  const cls = res => 'res-' + res.split(' ')[0];
+  $('#hBody').innerHTML = list.map(h => `<tr><td>${esc((h.started || '').replace('T', ' ').replace('Z', ''))}</td><td>${esc((h.finished || '').replace('T', ' ').replace('Z', ''))}</td>
+    <td>${esc(h.station)}</td><td>${esc(h.type)}</td><td>${esc(h.target)}</td><td class="${cls(h.result)}">${esc(h.result)}</td>
+    <td class="note" style="white-space:normal;min-width:200px">${esc(h.detail)}</td>
+    <td>${h.log ? `<a href="${h._base}/api/log?p=${encodeURIComponent(h.log)}" target="_blank" rel="noopener" title="${esc(h.log)}">log</a>` : ''}</td></tr>`).join('') ||
+    '<tr><td colspan="8" class="note">No jobs match.</td></tr>';
+}
+$('#histBtn').onclick = () => {
+  const box = $('#history'), show = box.hidden; box.hidden = !show; $('#histBtn').setAttribute('aria-expanded', String(show));
+  if (show) loadHistory();
+};
+$('#hReload').onclick = loadHistory;
+['#hType', '#hResult', '#hQ'].forEach(s => $(s).addEventListener('input', renderHistory));
+
+// ---------- events ----------
+$('#thead').onclick = e => {
+  const th = e.target.closest('th'); const k = th && th.dataset.k; if (!k) return;
+  sortDir = k === sortKey ? -sortDir : 1; sortKey = k; render();
+};
+$('#tbody').onclick = e => {
+  const b = e.target.closest('button.exp'); if (!b) return;
+  const k = b.closest('tr').dataset.k;
+  if (open.has(k)) { open.delete(k); detailCache.delete(k); } else open.add(k);
+  render();
+};
+['#q', '#fStation', '#fKind', '#fStatus', '#fBug', '#fPipe', '#fBoth', '#fPlots', '#fCoords'].forEach(s => $(s).addEventListener('input', render));
+$('#reload').onclick = () => refresh(true);
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
+refresh(true);
+setInterval(() => { if (!document.hidden) refresh(false); }, POLL_MS);
+setInterval(async () => { if (document.hidden) return; await loadJobs(); renderJobs(); }, 20000);
+</script>
+</body>
+</html>
