@@ -607,7 +607,37 @@ def disk_device_health():
         if h['fw'] not in ('', '0'): h['problems'].append(f"RAID firmware crash state {h['fw']}")
         if h['klog_errors']: h['problems'].append(f"{h['klog_errors']} kernel-log errors since boot")
         h['status'] = 'problem' if h['problems'] else 'ok'
+        h['blk'] = blk
         out.append(h)
+    return out
+
+
+_DSK = {'prev': None}
+
+
+def _diskstats():
+    """{device: (t, bytes read, bytes written, ms busy)} from /proc/diskstats (sectors are 512 B)."""
+    t, d = time.time(), {}
+    for ln in _rd('/proc/diskstats').splitlines():
+        p = ln.split()
+        if len(p) >= 13: d[p[2]] = (t, int(p[5]) * 512, int(p[9]) * 512, int(p[12]))
+    return d
+
+
+def disk_activity(devs):
+    """Read/write MB/s and % busy per block device, averaged since the previous call (>= 0.5 s)."""
+    cur = _diskstats()
+    if _DSK['prev'] is None:
+        _DSK['prev'] = cur; time.sleep(0.5); cur = _diskstats()
+    prev, out = _DSK['prev'], {}
+    for dv in devs:
+        if dv in cur and dv in prev and cur[dv][0] > prev[dv][0]:
+            dt = cur[dv][0] - prev[dv][0]
+            out[dv] = {'read_mbs': round((cur[dv][1] - prev[dv][1]) / dt / 1e6, 2),
+                       'write_mbs': round((cur[dv][2] - prev[dv][2]) / dt / 1e6, 2),
+                       'busy_pct': round(min(100.0, (cur[dv][3] - prev[dv][3]) / (dt * 10)), 1),
+                       'window_s': round(dt, 1)}
+    _DSK['prev'] = cur
     return out
 
 
@@ -644,8 +674,11 @@ def system_status():
                              'mem_total_mib': num(p[4]), 'temp_c': num(p[5]), 'power_w': num(p[6])})
         except Exception:
             pass
+    disks = disk_device_health()
+    act = disk_activity([h['blk'] for h in disks if h.get('blk')])
+    for h in disks: h['activity'] = act.get(h.get('blk'))
     v = {'station': CFG['station'], 'utc': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
-         'cpu': cpu, 'ram': ram, 'gpus': gpus, 'disks': disk_device_health()}
+         'cpu': cpu, 'ram': ram, 'gpus': gpus, 'disks': disks}
     _SYS.update(t=now, v=v)
     return v
 

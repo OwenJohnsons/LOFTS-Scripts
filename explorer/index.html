@@ -431,9 +431,11 @@ function healthLine(s, disk) {
     h.fw !== '' && `RAID firmware crash state ${esc(h.fw)}`,
     h.klog_errors != null ? `${h.klog_errors} kernel-log errors since boot` : 'kernel log not readable'].filter(Boolean).join(' · ');
   const st = h.status === 'ok' ? '<span class="ok">OK</span>' : `<span class="bad">CHECK: ${esc(h.problems.join('; '))}</span>`;
-  return `<div class="health">Drive health: ${st} <span class="note">· ${facts} · SMART needs root, not read · checked ${hhmm(s.sys.utc)}</span></div>`;
+  const a = h.activity, io = a ? `<br>Activity: <b>${a.busy_pct.toFixed(0)}% busy</b> <span class="note">· read ${MBs(a.read_mbs)} · write ${MBs(a.write_mbs)}</span>` : '';
+  return `<div class="health">Drive health: ${st} <span class="note">· ${facts} · SMART needs root, not read · checked ${hhmm(s.sys.utc)}</span>${io}</div>`;
 }
 const GiB = b => (b / 2 ** 30).toFixed(b >= 100 * 2 ** 30 ? 0 : 1) + ' GiB';
+const MBs = v => (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + ' MB/s';
 function meter(label, pct, value, sub) {
   const c = pct >= 90 ? 'bad' : pct >= 75 ? 'warn' : '';
   return `<div class="meter"><div class="k">${label}</div><div class="v">${value}</div>
@@ -455,6 +457,11 @@ function renderSys() {
         `${esc(g.name)} · mem ${(g.mem_used_mib / 1024).toFixed(1)} / ${(g.mem_total_mib / 1024).toFixed(1)} GiB (${mp.toFixed(0)}%)${g.temp_c != null ? ' · ' + g.temp_c.toFixed(0) + ' °C' : ''}${g.power_w != null ? ' · ' + g.power_w.toFixed(0) + ' W' : ''}`));
     });
     else ms.push(meter('GPU', 0, 'none', 'no NVIDIA GPU found (nvidia-smi)'));
+    (y.disks || []).forEach(h => {
+      const a = h.activity;
+      ms.push(a ? meter(`Disk ${esc(h.disk)}`, a.busy_pct, a.busy_pct.toFixed(0) + '% busy', `read ${MBs(a.read_mbs)} · write ${MBs(a.write_mbs)} · ${esc(h.device)}, over ${a.window_s} s`)
+                : meter(`Disk ${esc(h.disk)}`, 0, 'n/a', 'activity not available'));
+    });
     return `<div class="card"><h2>${esc(name)} system <span class="note">· checked ${hhmm(y.utc)}</span></h2><div class="meters">${ms.join('')}</div></div>`;
   }).join('');
 }
