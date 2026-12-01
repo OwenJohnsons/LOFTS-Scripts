@@ -24,7 +24,7 @@
     "/datax2"
   ],
   "peers": [
-    "http://localhost:8766"
+    "http://localhost:8081"
   ],
   "presto_enabled": true,
   "presto_ncpus": 8,
@@ -48,5 +48,6 @@
   "transientx_container": "/datax2/projects/LOFTS/software/transientX.sif",
   "udp_host": "blc00.bl.pvt",
   "presto_container": "/datax2/obs/singularity/pulsar-gpu-dsp_latest.simg",
-  "presto_ld_library_path": "/opt/intel/oneapi/compiler/2021.1-beta10/linux/compiler/lib/intel64_lin:/home/soft/presto/lib:/usr/local/lib"
+  "presto_ld_library_path": "/opt/intel/oneapi/compiler/2021.1-beta10/linux/compiler/lib/intel64_lin:/home/soft/presto/lib:/usr/local/lib",
+  "port": 8080
 }

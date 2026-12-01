@@ -24,7 +24,7 @@
     "/datax2"
   ],
   "peers": [
-    "http://localhost:8765"
+    "http://localhost:8080"
   ],
   "presto_enabled": false,
   "presto_ncpus": 8,
@@ -40,5 +40,6 @@
   "bary_site": "p",
   "python": "/home/owen/.conda/envs/IATP38/bin/python",
   "transientx_enabled": false,
-  "transientx_container": "/datax2/projects/LOFTS/software/transientX.sif"
+  "transientx_container": "/datax2/projects/LOFTS/software/transientX.sif",
+  "port": 8080
 }

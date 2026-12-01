@@ -11,7 +11,7 @@
 
 Only coordinates are sent to external services. Binds to 127.0.0.1 only; view it through an SSH tunnel.
 Cross-origin requests are accepted only from http://localhost:<port> / http://127.0.0.1:<port> pages.
-Usage: python server.py [--port 8765]
+Usage: python server.py [--port N]   (default: "port" in the site file, else 8765)
 """
 import os, re, csv, glob, json, time, shutil, hashlib, argparse, threading, datetime, subprocess
 import urllib.parse, urllib.request
@@ -1068,7 +1068,7 @@ class H(BaseHTTPRequestHandler):
 
 
 if __name__ == '__main__':
-    ap = argparse.ArgumentParser(); ap.add_argument('--port', type=int, default=8765)
+    ap = argparse.ArgumentParser(); ap.add_argument('--port', type=int, default=CFG.get('port', 8765))
     a = ap.parse_args()
     threading.Thread(target=scanner, daemon=True).start()
     if CFG.get('presto_enabled'):

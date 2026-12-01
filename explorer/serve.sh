@@ -1,15 +1,16 @@
 #!/bin/bash
 # Start the LOFTS explorer on 127.0.0.1:<port>.
-# Usage: serve.sh [port] [STATION]
+# Usage: serve.sh [port] [STATION]      (port default: "port" in the site file, else 8765)
 #   STATION (IE613, SE607) selects site.<STATION>.json next to this script; without it site.json
 #   (a per-machine symlink, not in git) is used. Log: <state_dir>/server.log (state_dir from the site file,
 #   default <lofts_root>/explorer), so the code directory can be a plain git checkout.
 cd "$(dirname "$(readlink -f "$0")")"
-port=${1:-8765}
+port=${1:-}
 [[ -n "${2:-}" ]] && export LOFTS_SITE=site.$2.json
 site=${LOFTS_SITE:-site.json}
 [[ -f "$site" ]] || { echo "no $site: pass the station (serve.sh $port IE613) or 'ln -s site.<STATION>.json site.json'"; exit 1; }
-read -r cfgpy state < <(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c.get("python") or "-", c.get("state_dir") or c["lofts_root"]+"/explorer")' "$site")
+read -r cfgpy state cfgport < <(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c.get("python") or "-", c.get("state_dir") or c["lofts_root"]+"/explorer", c.get("port", 8765))' "$site")
+port=${port:-$cfgport}
 mkdir -p "$state" || exit 1
 PY=${PYTHON:-$cfgpy}
 [[ -x "$PY" ]] || PY=$(command -v python3)

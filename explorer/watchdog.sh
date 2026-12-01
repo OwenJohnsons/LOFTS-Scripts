@@ -10,18 +10,19 @@
 # Every action is logged to <state_dir>/watchdog.log; "OK" checks are not logged.
 # Queued explorer jobs run in their own sessions, so a restart does not stop them (the queue recovers them).
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
-port=8765; st=""; boot=""; loop=""
+port=""; st=""; boot=""; loop=""
 for a in "$@"; do case $a in --boot) boot=1;; --loop) loop=1;; [0-9]*) port=$a;; *) st=$a;; esac; done
 here=$PWD
 site=site.json; [[ -n "$st" ]] && site=site.$st.json
-read -r disks state < <(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(",".join(c.get("disks",[])) or "-", c.get("state_dir") or c["lofts_root"]+"/explorer")' "$site") || exit 1
+read -r disks state cfgport < <(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(",".join(c.get("disks",[])) or "-", c.get("state_dir") or c["lofts_root"]+"/explorer", c.get("port", 8765))' "$site") || exit 1
+port=${port:-$cfgport}                                          # default: "port" in the site file
 mkdir -p "$state"; log=$state/watchdog.log
 say() { echo "$(date -u +%FT%TZ) $*" >> "$log"; }
 if [[ -n "$loop" ]]; then
   exec 8> "$state/.watchdog_loop.lock"; flock -n 8 || { echo "a watchdog loop is already running for $state"; exit 0; }
   say "watchdog loop started (pid $$, port $port${st:+, $st}, every 5 min)"
   first=${boot:+--boot}
-  while true; do "$0" "$port" $st $first 8>&-; first=""; sleep 300; done
+  while true; do "$0" "$port" $st $first 8>&-; first=""; sleep 300 8>&-; done
 fi
 exec 9> "$state/.watchdog.lock"; flock -n 9 || exit 0         # one watchdog at a time
 export PATH=/usr/local/bin:/usr/bin:/bin:$PATH                 # cron's PATH is minimal (singularity, convert, ps)
