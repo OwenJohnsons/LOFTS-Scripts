@@ -515,6 +515,98 @@ def disk_usage(rows):
                     'categories': c, 'detail': detail[dsk], 'non_lofts': max(0, u.used - lofts)})
     return out
 
+
+_CPU = {'prev': None}
+_SYS = {'t': 0, 'v': None}
+
+
+def _cpu_times():
+    with open('/proc/stat') as f:
+        v = [int(x) for x in f.readline().split()[1:]]
+    return sum(v), v[3] + (v[4] if len(v) > 4 else 0)   # total, idle + iowait
+
+
+def _rd(p, default=''):
+    try:
+        with open(p) as f: return f.read().strip()
+    except OSError: return default
+
+
+def disk_health():
+    """Per data disk, without root: block-device state, I/O error counter, RAID-controller firmware state,
+    and kernel-log I/O / filesystem errors. SMART needs root (smartctl), so it is not read here."""
+    mounts = {}
+    for ln in _rd('/proc/mounts').splitlines():
+        p = ln.split()
+        if len(p) > 2: mounts[p[1]] = (p[0], p[2])
+    try:
+        klog = subprocess.run(['dmesg'], capture_output=True, text=True, timeout=5)
+        klog = klog.stdout.splitlines() if klog.returncode == 0 else None
+    except Exception:
+        klog = None
+    out = []
+    for dsk in CFG.get('disks', []):
+        src, fs = mounts.get(dsk, ('', ''))
+        part = os.path.basename(os.path.realpath(src)) if src.startswith('/dev/') else ''
+        blk = part if not part or os.path.exists(f'/sys/block/{part}') else re.sub(r'p?\d+$', '', part)
+        dev = f'/sys/block/{blk}/device'
+        h = {'disk': dsk, 'device': src, 'fs': fs, 'model': _rd(dev + '/model'), 'state': _rd(dev + '/state'),
+             'io_errors': None, 'fw': '', 'klog_errors': None, 'problems': []}
+        try: h['io_errors'] = int(_rd(dev + '/ioerr_cnt', '0'), 0)
+        except ValueError: pass
+        host = glob.glob(f'{dev}/../../scsi_host/host*/fw_crash_state') if blk else []   # megaraid_sas only
+        if host: h['fw'] = _rd(host[0])
+        if klog is not None and blk:
+            pat = re.compile(rf'\b{re.escape(blk)}\d*\b.*(error|fail|corrupt|shutdown)', re.I)
+            h['klog_errors'] = sum(1 for ln in klog if pat.search(ln))
+        if not src: h['problems'].append('not mounted')
+        if h['state'] and h['state'] != 'running': h['problems'].append(f"device state {h['state']}")
+        if h['fw'] not in ('', '0'): h['problems'].append(f"RAID firmware crash state {h['fw']}")
+        if h['klog_errors']: h['problems'].append(f"{h['klog_errors']} kernel-log errors since boot")
+        h['status'] = 'problem' if h['problems'] else 'ok'
+        out.append(h)
+    return out
+
+
+def system_status():
+    """CPU, RAM (with ECC error counts), GPU and data-disk health. Cached for 10 s; cheap reads only."""
+    now = time.time()
+    if _SYS['v'] and now - _SYS['t'] < 10: return _SYS['v']
+    tot, idle = _cpu_times()
+    if _CPU['prev'] is None or tot == _CPU['prev'][0]:
+        _CPU['prev'] = (tot, idle); time.sleep(0.3); tot, idle = _cpu_times()
+    pt, pi = _CPU['prev']; _CPU['prev'] = (tot, idle)
+    cpu = {'pct': round(100 * (1 - (idle - pi) / max(1, tot - pt)), 1), 'ncpu': os.cpu_count(),
+           'load': [round(x, 2) for x in os.getloadavg()]}
+    mi = {}
+    for ln in _rd('/proc/meminfo').splitlines():
+        k, _, v = ln.partition(':')
+        if v.split(): mi[k] = int(v.split()[0]) * 1024
+    ce = ue = 0; edac = glob.glob('/sys/devices/system/edac/mc/mc*/')
+    for m in edac:
+        ce += int(_rd(m + 'ce_count', '0') or 0); ue += int(_rd(m + 'ue_count', '0') or 0)
+    ram = {'total': mi.get('MemTotal', 0), 'available': mi.get('MemAvailable', 0),
+           'swap_total': mi.get('SwapTotal', 0), 'swap_free': mi.get('SwapFree', 0),
+           'ecc': {'corrected': ce, 'uncorrected': ue} if edac else None}
+    num = lambda x: float(x) if re.fullmatch(r'[\d.]+', x) else None
+    gpus = []
+    if shutil.which('nvidia-smi'):
+        try:
+            r = subprocess.run(['nvidia-smi', '--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw',
+                                '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=10)
+            for ln in r.stdout.strip().splitlines():
+                p = [x.strip() for x in ln.split(',')]
+                if len(p) < 7: continue
+                gpus.append({'index': p[0], 'name': p[1], 'util': num(p[2]), 'mem_used_mib': num(p[3]),
+                             'mem_total_mib': num(p[4]), 'temp_c': num(p[5]), 'power_w': num(p[6])})
+        except Exception:
+            pass
+    v = {'station': CFG['station'], 'utc': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+         'cpu': cpu, 'ram': ram, 'gpus': gpus, 'disks': disk_health()}
+    _SYS.update(t=now, v=v)
+    return v
+
+
 STATE = {'payload': None, 'error': None, 'scanning': False}
 
 
@@ -970,6 +1062,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, STATE['payload']['body'])
             if u.path == '/api/jobs':
                 return self.send(200, json.dumps(jobs()).encode())
+            if u.path == '/api/system':
+                return self.send(200, json.dumps(system_status()).encode())
             if u.path == '/api/peer-cache':
                 st = q.get('station', '')
                 if st:
