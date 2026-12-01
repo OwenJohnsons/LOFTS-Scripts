@@ -110,6 +110,17 @@ pre.prestolog { font-size: 11px; max-height: 180px; overflow: auto; background: 
 .pie table { border-collapse: collapse; font-size: 12px; width: 100%; }
 .pie td { padding: 2px 6px 2px 0; }
 .pie td.num { text-align: right; white-space: nowrap; }
+.rhealth { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
+@media (max-width: 900px) { .rhealth { grid-template-columns: 1fr; } }
+.hgrid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; margin: 8px 0 6px; }
+.hcell { border-radius: 4px; padding: 5px 0 4px; text-align: center; font-size: 11px; line-height: 1.2; color: #fff; cursor: default; border: 2px solid transparent; }
+.hcell.good { background: var(--ok); color: #0b1f10; }
+.hcell.bad { background: var(--bad); color: #2a0505; font-weight: 700; }
+.hcell b { display: block; font-size: 12px; }
+.hcell:hover { border-color: var(--text); }
+.hsum { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; }
+.hsum .bad { color: var(--bad); font-weight: 650; } .hsum .good { color: var(--ok); }
+.hleg i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
 .pie i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
 .skybox { position: relative; width: 100%; aspect-ratio: 1 / 1; background: #000; border-radius: 6px; overflow: hidden; }
 .skybox img, .skybox svg { position: absolute; inset: 0; width: 100%; height: 100%; }
@@ -150,6 +161,7 @@ a { color: var(--accent); }
   <section aria-label="Progress summary">
     <div class="sys" id="sys"></div>
     <div class="pies" id="pies"></div>
+    <div class="rhealth" id="health" aria-label="Disk drive health"></div>
     <div class="tiles" id="tiles"></div>
     <div class="charts">
       <div class="card">
@@ -269,7 +281,7 @@ async function loadSelf() {
   const s = stations[selfStation] = stations[selfStation] || { base: '' };
   try {
     const p = await getJSON('/api/rows', 30000);
-    Object.assign(s, { mode: 'live', asof: p.generated_utc, rows: p.rows, disk: p.disk_usage || [], presto: !!p.presto_enabled, flags: p.run_flags || {}, error: null });
+    Object.assign(s, { mode: 'live', asof: p.generated_utc, rows: p.rows, disk: p.disk_usage || [], health: p.disk_health || null, presto: !!p.presto_enabled, flags: p.run_flags || {}, error: null });
   } catch (e) {
     Object.assign(s, { mode: s.rows ? 'live' : 'offline', error: site.error || (site.scanning ? 'first scan still running' : e.message) });
   }
@@ -282,11 +294,11 @@ async function loadPeers() {
     try {
       const site = await getJSON(base + '/api/site', 5000);
       const p = await getJSON(base + '/api/rows', 30000);
-      stations[site.station] = Object.assign(stations[site.station] || {}, { base, mode: 'live', asof: p.generated_utc, rows: p.rows, disk: p.disk_usage || [], presto: !!p.presto_enabled, flags: p.run_flags || {}, error: null });
+      stations[site.station] = Object.assign(stations[site.station] || {}, { base, mode: 'live', asof: p.generated_utc, rows: p.rows, disk: p.disk_usage || [], health: p.disk_health || null, presto: !!p.presto_enabled, flags: p.run_flags || {}, error: null });
       seen.add(site.station);
       // keep a copy on this station's server for viewers who are not connected to the peer
       fetch('/api/peer-cache', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ station: site.station, generated_utc: p.generated_utc, rows: p.rows, disk_usage: p.disk_usage || [] }) }).catch(() => {});
+        body: JSON.stringify({ station: site.station, generated_utc: p.generated_utc, rows: p.rows, disk_usage: p.disk_usage || [], disk_health: p.disk_health || null }) }).catch(() => {});
     } catch (e) { /* peer not reachable through this browser */ }
   }
   for (const [name, s] of Object.entries(stations)) if (name !== selfStation && s.mode === 'live' && !seen.has(name)) { s.mode = 'offline'; s.base = null; }
@@ -296,7 +308,7 @@ async function loadPeers() {
     if (seen.has(st) || st === selfStation) continue;
     try {
       const c = await getJSON('/api/peer-cache?station=' + encodeURIComponent(st), 30000);
-      stations[st] = Object.assign(stations[st] || {}, { base: null, mode: 'cached', asof: c.generated_utc, cachedAt: c.cached_utc, rows: c.rows, disk: c.disk_usage || [], presto: false, error: null });
+      stations[st] = Object.assign(stations[st] || {}, { base: null, mode: 'cached', asof: c.generated_utc, cachedAt: c.cached_utc, rows: c.rows, disk: c.disk_usage || [], health: c.disk_health || null, presto: false, error: null });
     } catch (e) {}
   }
 }
@@ -359,7 +371,7 @@ async function refresh(full) {
     if (full) await loadPeers(); else await pollPeers();
     await loadJobs();
   } catch (e) { $('#sub').innerHTML = `<span class="err">Failed to load: ${esc(e.message)}</span>`; }
-  rebuildRows(); fillFilters(); render(); renderStations(); renderJobs(); renderSys(); renderDisks();
+  rebuildRows(); fillFilters(); render(); renderStations(); renderJobs(); renderSys(); renderDisks(); renderHealth();
 }
 
 function renderStations() {
@@ -474,6 +486,36 @@ function renderDisks() {
     showTip(e, `<b>${k}</b>: ${TB(v)}${det}${what}`);
   };
   $('#pies').onmouseleave = hideTip;
+}
+
+// ---------- drive health (RAID controller status file, see server.py disk_health) ----------
+function renderHealth() {
+  const cards = [];
+  Object.entries(stations).sort().forEach(([name, s]) => {
+    const h = s.health;
+    if (!h) return;
+    if (!h.available) { cards.push(`<div class="card"><h2>${esc(name)} drive health</h2><div class="note">${esc(h.reason || 'not available')}</div></div>`); return; }
+    const dr = h.drives, nb = dr.filter(d => !d.ok).length, sm = h.summary || {};
+    const cells = dr.map((d, i) => `<div class="hcell ${d.ok ? 'good' : 'bad'}" data-st="${esc(name)}" data-i="${i}" role="img"
+        aria-label="slot ${d.slot}: ${d.ok ? 'good' : 'bad, ' + esc(d.why.join(', '))}"><b>${d.ok ? '' : '✕ '}${d.slot}</b>${d.temp_c != null ? d.temp_c.toFixed(0) + '°C' : ''}</div>`).join('');
+    const vd = sm.virtual_Total != null ? `<span class="${sm.virtual_Degraded || sm.virtual_Offline ? 'bad' : 'good'}">virtual drives: ${sm.virtual_Total} total, ${sm.virtual_Degraded || 0} degraded, ${sm.virtual_Offline || 0} offline</span>` : '';
+    const pd = sm.physical_Failed != null ? `<span class="${sm.physical_Failed || sm.physical_Critical ? 'bad' : 'good'}">controller: ${sm.physical_Failed} failed, ${sm.physical_Critical || 0} critical drives</span>` : '';
+    cards.push(`<div class="card"><h2>${esc(name)} drive health <span class="note">${esc((h.controller || {}).product_name || 'RAID controller')} · status from ${hhmm(h.updated_utc)} (${h.age_min.toFixed(0)} min old, refreshed every 15 min)${s.mode === 'cached' ? ' · cached' : ''}</span></h2>
+      <div class="hsum hleg"><span><i style="background:var(--ok)"></i>Good: ${dr.length - nb}</span><span${nb ? ' class="bad"' : ''}><i style="background:var(--bad)"></i>Bad: ${nb}</span>${vd}${pd}</div>
+      <div class="hgrid">${cells}</div>
+      <div class="note">Slot number and temperature per drive. Bad = not Online, SMART alert, or predictive-failure count &gt; 0. Hover a drive for details.</div></div>`);
+  });
+  const el = $('#health');
+  el.innerHTML = cards.join('');
+  el.onmousemove = e => {
+    const t = e.target.closest('.hcell'); if (!t) return hideTip();
+    const d = stations[t.dataset.st].health.drives[+t.dataset.i];
+    showTip(e, `<b>Slot ${d.slot}</b> (enclosure ${d.enclosure}) · <b>${d.ok ? 'Good' : 'Bad'}</b>${d.why.length ? '<br>' + esc(d.why.join('; ')) : ''}
+      <br>State: ${d.online ? 'Online, spun up' : 'not Online'}${d.disk_group != null ? ' · disk group ' + d.disk_group : ' · in no disk group'}
+      <br>Size: ${d.size_tb} TB · Temperature: ${d.temp_c != null ? d.temp_c + ' °C' : 'n/a'}
+      <br>Errors: media ${d.err_media}, other ${d.err_other}, predictive ${d.err_predictive} · SMART alert: ${d.smart_alert ? 'yes' : 'no'}`);
+  };
+  el.onmouseleave = hideTip;
 }
 
 function fillFilters() {
@@ -990,7 +1032,7 @@ $('#reload').onclick = () => refresh(true);
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
 refresh(true);
 setInterval(() => { if (!document.hidden) refresh(false); }, POLL_MS);
-setInterval(async () => { if (document.hidden) return; await loadJobs(); renderJobs(); renderSys(); renderDisks(); }, 20000);
+setInterval(async () => { if (document.hidden) return; await loadJobs(); renderJobs(); renderSys(); renderDisks(); renderHealth(); }, 20000);
 </script>
 </body>
 </html>

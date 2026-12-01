@@ -4,13 +4,11 @@
   "port_prefix": "1607",
   "lofts_root": "/datax2/projects/LOFTS",
   "voltage_roots": [
-    "/datax/Projects",
-    "/datax/projects",
-    "/datax/lane0/BF",
-    "/datax/lane1/BF",
-    "/datax/lane2/BF",
-    "/datax/lane3/BF",
-    "/datax2/projects/LOFTS/unprocessed"
+    "/datax/projects/proj21",
+    "/datax/lane0/BF/SE607/Projects/proj21",
+    "/datax/lane1/BF/SE607/Projects/proj21",
+    "/datax/lane2/BF/SE607/Projects/proj21",
+    "/datax/lane3/BF/SE607/Projects/proj21"
   ],
   "staging": "/datax2/projects/LOFTS/staging",
   "bug_tsv_glob": "/datax2/projects/LOFTS/bandpass-bug/bandpass_bug_SE607_0002_*.tsv",
@@ -38,7 +36,7 @@
   "bliss_device": "cuda:0",
   "barycentre_exe": "/home/obs/linux_64/BaryCentricCorrection/barycentre_seti",
   "bary_site": "p",
-  "python": "/home/owen/.conda/envs/IATP38/bin/python",
+  "python": "/home/owen/anaconda3/envs/SATP38/bin/python",
   "transientx_enabled": false,
   "transientx_container": "/datax2/projects/LOFTS/software/transientX.sif",
   "port": 8080

@@ -462,6 +462,49 @@ def du_bytes(path, ttl=3600):
     return v
 
 
+RAID_PROM = CFG.get('raid_prom', '/var/run/prometheus/megacli.prom')
+
+
+def disk_health():
+    """Per-drive health of the RAID controller, read from the Prometheus text file that root's cron writes every
+    15 min (/etc/cron.d/megacli2prom -> /usr/local/sbin/megacli2prom.py, world-readable). No root access needed.
+    Exporter facts used as-is: pd_info type=state is 255 for MegaCli "Online, Spun Up" and 0 for ANY other
+    firmware state (Failed, Unconfigured, Hot Spare, Rebuild ... are not distinguished by the exporter);
+    megacli_drives gives the controller's own virtual/physical totals (incl. Degraded VDs and Failed PDs).
+    A drive is 'bad' if its state is not Online, or SMART alert is set, or its predictive-failure count > 0."""
+    if not RAID_PROM or not os.path.exists(RAID_PROM):
+        return {'available': False, 'source': RAID_PROM or '', 'reason': 'no RAID status file on this station'}
+    slots, summary, ctrl = {}, {}, {}
+    for line in open(RAID_PROM):
+        if line.startswith('#'): continue
+        m = re.match(r'(\w+)\{(.*)\}\s+(\S+)', line)
+        if not m: continue
+        name, lab, val = m.groups()
+        L = dict(re.findall(r'(\w+)="([^"]*)"', lab))
+        try: v = float(val)
+        except ValueError: continue
+        if name == 'megacli_drives': summary[f"{L.get('type')}_{L.get('state')}"] = int(v)
+        elif name == 'megacli_controller': ctrl = {k: L[k] for k in ('product_name', 'firmware_version') if k in L}
+        elif 'slot' in L:
+            d = slots.setdefault((int(L.get('adapter', 0)), int(L['enclosure']), int(L['slot'])), {})
+            if name == 'megacli_pd_info': d[L['type']] = v
+            elif name == 'megacli_pd_errors': d['err_' + L['type']] = int(v)
+            elif name == 'megacli_pd_temperature' and L.get('type') == 'celsius': d['temp_c'] = v
+    out = []
+    for (a, e, s), d in sorted(slots.items()):
+        online = d.get('state') == 255
+        why = [w for w, c in (('not Online (exporter state code %d)' % d.get('state', -1), not online),
+                              ('SMART alert', d.get('smart_alert', 0) > 0),
+                              ('predictive-failure count %d' % d.get('err_predictive', 0), d.get('err_predictive', 0) > 0)) if c]
+        out.append(dict(adapter=a, enclosure=e, slot=s, ok=not why, why=why, online=online,
+                        disk_group=int(d['disk_group']) if 'disk_group' in d else None,
+                        smart_alert=bool(d.get('smart_alert')), err_media=d.get('err_media', 0), err_other=d.get('err_other', 0),
+                        err_predictive=d.get('err_predictive', 0), temp_c=d.get('temp_c'), size_tb=round(d.get('size_raw', 0) / 1e12, 2)))
+    mt = os.path.getmtime(RAID_PROM)
+    return {'available': True, 'source': RAID_PROM, 'updated_utc': datetime.datetime.utcfromtimestamp(mt).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'age_min': round((time.time() - mt) / 60, 1), 'controller': ctrl, 'summary': summary, 'drives': out}
+
+
 def disk_usage(rows):
     devs = {}
     for dsk in CFG.get('disks', []):
@@ -532,7 +575,7 @@ def _rd(p, default=''):
     except OSError: return default
 
 
-def disk_health():
+def disk_device_health():
     """Per data disk, without root: block-device state, I/O error counter, RAID-controller firmware state,
     and kernel-log I/O / filesystem errors. SMART needs root (smartctl), so it is not read here."""
     mounts = {}
@@ -602,7 +645,7 @@ def system_status():
         except Exception:
             pass
     v = {'station': CFG['station'], 'utc': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
-         'cpu': cpu, 'ram': ram, 'gpus': gpus, 'disks': disk_health()}
+         'cpu': cpu, 'ram': ram, 'gpus': gpus, 'disks': disk_device_health()}
     _SYS.update(t=now, v=v)
     return v
 
@@ -663,6 +706,10 @@ def scan_once():
             p['disk_usage'] = disk_usage(p['rows'])
         except Exception as e:
             p['disk_usage'] = []; p['warnings'].append(f'disk usage failed: {type(e).__name__}: {e}')
+        try:
+            p['disk_health'] = disk_health()
+        except Exception as e:
+            p['disk_health'] = {'available': False, 'reason': f'{type(e).__name__}: {e}'}
         p['presto_enabled'] = bool(CFG.get('presto_enabled'))
         p['run_flags'] = run_flags()
         p['body'] = json.dumps(p).encode()

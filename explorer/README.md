@@ -13,7 +13,7 @@ the IE613 value as the default, and gate a job kind with `<kind>_enabled` (+ an 
 
 Keys read from the site file (besides station names and data roots): `python`, `disks` (also the
 singularity bind list, `$LOFTS_BIND`), `presto_container`, `presto_ld_library_path`, `transientx_container`,
-`bliss_container`, `bliss_device`, `barycentre_exe`, `bary_site`, `udp_host`, `peers`, `state_dir`, `*_enabled`.
+`bliss_container`, `bliss_device`, `barycentre_exe`, `bary_site`, `udp_host`, `peers`, `state_dir`, `raid_prom` (RAID status file for the drive-health grid, default /var/run/prometheus/megacli.prom), `*_enabled`.
 
 ## Deploy / update a station (code from git, data outside it)
 
