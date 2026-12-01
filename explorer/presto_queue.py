@@ -19,7 +19,7 @@ SCRIPT = os.path.join(HERE, 'presto_atnf.sh')
 os.makedirs(LOGS, exist_ok=True)
 _lock = threading.Lock()
 _wake = threading.Event()
-KIND_LABEL = {'presto': 'PRESTO fold', 'voltage': 'Filterbank generation from voltages', 'bliss': 'BLISS search', 'transientx': 'TransientX search', 'spandak': 'SPANDAK search'}
+KIND_LABEL = {'presto': 'PRESTO fold', 'voltage': 'Filterbank generation from voltages', 'bliss': 'BLISS search', 'transientx': 'TransientX search', 'spandak': 'SPANDAK search', 'turboseti': 'turboSETI search'}
 
 
 def _now(): return datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')

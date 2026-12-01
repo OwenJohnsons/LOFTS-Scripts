@@ -346,22 +346,128 @@ def voltage_gate():
     return True, ''
 
 
-def bliss_spec(r):
-    if not CFG.get('bliss_enabled'): raise ValueError(CFG.get('bliss_disabled_reason') or f"BLISS is disabled on {CFG['station']}")
+# ---------------- BLISS / turboSETI windows (seti_job.sh) ----------------
+# Defaults = the earlier turboSETI study (logs in <turboseti_root>/<date>/<ID>/*.log, /datax2/oto/bary.sh):
+# barycentre_seti -site <bary_site>, max_drift 4 Hz/s, min_drift 0, snr 10, n_coarse_chan = nchans / 65536.
+# BLISS has no minimum drift: |drift| <= max is searched as -md -max -MD max, zero-drift hits kept (--nofilter-zero-drift)
+# as turboSETI min_drift 0 keeps them.
+SETI_KINDS = ('bliss', 'turboseti')
+SETI_NAME = {'bliss': 'BLISS', 'turboseti': 'turboSETI'}
+SETI_FINE = 65536                     # fine channels per coarse channel in the LOFTS .0000 product
+SETI_DEFAULTS = dict(snr=10.0, max_drift=4.0, min_drift=0.0, bary=True, zero_drift=True, cc_first=0, cc_count=0,
+                     maxplot=20, keep=False, nparallel=1)
+SETI_LIMITS = dict(snr=(3, 10000), max_drift=(0.01, 100), min_drift=(0, 100), cc_first=(0, 100000), cc_count=(0, 100000),
+                   maxplot=(0, 200), nparallel=(1, 64))
+SETI_INT = ('cc_first', 'cc_count', 'maxplot', 'nparallel')
+
+
+def seti_enabled(kind):
+    if kind == 'bliss':
+        return bool(CFG.get('bliss_enabled')), '' if CFG.get('bliss_enabled') else (CFG.get('bliss_disabled_reason') or f"BLISS runs are disabled on {CFG['station']}")
+    return bool(CFG.get('turboseti_enabled')), '' if CFG.get('turboseti_enabled') else (CFG.get('turboseti_disabled_reason') or f"turboSETI runs are disabled on {CFG['station']}")
+
+
+def seti_source(r):
+    """The .0000 product searched: the original, or for bandpass-bug scans the lane-0 _diced file."""
     f0 = {f['variant']: f['path'] for f in r['fil_files'] if f['product'] == '0000'}
     if r['bandpass_bug'] == 'BUGGED':
         if 'diced' not in f0: raise ValueError('bandpass-bug scan without a _diced .0000 yet: dice it first')
-        src = f0['diced']
-    elif 'original' in f0: src = f0['original']
-    else: raise ValueError('no .0000 filterbank for this scan')
-    ncoarse = int(round(inventory.read_header(src)['nchans'] / 65536))
+        return f0['diced']
+    if 'original' in f0: return f0['original']
+    raise ValueError('no .0000 filterbank for this scan')
+
+
+def seti_work(r):
     d = f"{ROOT}/{r['night_date']}/{r['dir']}"
-    workdir = d if os.access(d, os.W_OK) else os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'])
-    cmd = [os.path.join(HERE, 'bliss_job.sh'), src, workdir, CFG.get('bary_site', 'n'), CFG['barycentre_exe'], str(ncoarse),
-           CFG.get('bliss_device', 'cuda:0'), CFG['bliss_container'], CFG.get('python', sys.executable)]
-    return dict(kind='bliss', key=presto_queue.make_key('bliss', r['night_date'], r['dir']), station=CFG['station'],
-                night_date=r['night_date'], dir=r['dir'], id=r['id'], workdir=workdir, src=src, cmd=cmd,
-                detail=f'{os.path.basename(src)} · {ncoarse} coarse channels · |drift| <= 4 Hz/s · SNR >= 10')
+    return d if os.access(d, os.W_OK) else os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'])
+
+
+def seti_params(kind, raw, ncoarse=None):
+    p = dict(SETI_DEFAULTS)
+    for k, (lo, hi) in SETI_LIMITS.items():
+        if k in raw and raw[k] not in ('', None):
+            v = float(raw[k])
+            if not lo <= v <= hi: raise ValueError(f'{k}={v:g} outside [{lo}, {hi}]')
+            p[k] = int(v) if k in SETI_INT else v
+    for k in ('bary', 'zero_drift', 'keep'):
+        if k in raw: p[k] = bool(raw[k])
+    if kind == 'bliss': p['min_drift'] = 0.0; p['nparallel'] = 1        # not BLISS options
+    else: p['zero_drift'] = p['min_drift'] == 0                          # turboSETI keeps zero drift only when min_drift is 0
+    if p['min_drift'] >= p['max_drift']: raise ValueError('minimum drift must be below maximum drift')
+    if ncoarse is not None:
+        if p['cc_first'] >= ncoarse: raise ValueError(f'first coarse channel must be below {ncoarse}')
+        if p['cc_count'] == 0 or p['cc_first'] + p['cc_count'] > ncoarse: p['cc_count'] = ncoarse - p['cc_first']
+    return p
+
+
+def seti_device(kind):
+    return CFG.get('bliss_device', 'cuda:0') if kind == 'bliss' else ('GPU' if CFG.get('turboseti_gpu') else 'CPU')
+
+
+def seti_args(kind, p, ncoarse):
+    if kind == 'turboseti':
+        a = ['-M', f"{p['max_drift']:g}", '-m', f"{p['min_drift']:g}", '-s', f"{p['snr']:g}", '-n', str(ncoarse),
+             '-g', 'y' if CFG.get('turboseti_gpu') else 'n']
+        # GPU: double precision (-S n), as the earlier study (its logs: gpu_backend=True, precision=2). Checked 2026-12-01 on
+        # 59823.43889 (2080 Ti, cupy-cuda110 12.3.0): 2.3 min vs 4.1 min on the CPU; 349 of the CPU's 361 hits found again,
+        # the others are neighbouring drift steps at the same frequencies.
+        if CFG.get('turboseti_gpu'): a += ['-S', 'n']
+        if p['nparallel'] > 1: a += ['-p', str(p['nparallel'])]
+        if p['cc_count'] < ncoarse: a += ['-c', ','.join(str(c) for c in range(p['cc_first'], p['cc_first'] + p['cc_count']))]
+        return a
+    return ['-d', CFG.get('bliss_device', 'cuda:0'), '-s', f"{p['snr']:g}", '-md', f"{-p['max_drift']:g}", '-MD', f"{p['max_drift']:g}",
+            '-c', str(p['cc_first']), '--number-coarse', str(p['cc_count']), '--nchan-per-coarse', str(SETI_FINE),
+            '--nofilter-zero-drift' if p['zero_drift'] else '--filter-zero-drift']
+
+
+def seti_spec(kind, r, raw):
+    ok, why = seti_enabled(kind)
+    if not ok: raise ValueError(why)
+    src = seti_source(r); h = inventory.read_header(src)
+    if h['nchans'] % SETI_FINE: raise ValueError(f"{h['nchans']} channels are not a multiple of {SETI_FINE} (not a .0000 product?)")
+    ncoarse = h['nchans'] // SETI_FINE
+    p = seti_params(kind, raw, ncoarse)
+    hp = dict(p, keep=None, maxplot=None)
+    if kind == 'turboseti' and CFG.get('turboseti_gpu'): hp['device'] = 'GPU'   # GPU results differ slightly: its own run (CPU hashes unchanged)
+    hsh = hashlib.sha1(json.dumps(hp, sort_keys=True).encode()).hexdigest()[:8]
+    outdir = os.path.join(seti_work(r), kind, f'run_{hsh}')
+    os.makedirs(outdir, exist_ok=True)
+    p = dict(p, device=seti_device(kind))
+    json.dump(dict(p, source=src, n_coarse=ncoarse), open(os.path.join(outdir, 'params.json'), 'w'), indent=1)
+    args = seti_args(kind, p, ncoarse)
+    site = CFG.get('bary_site', 'n') if p['bary'] else 'none'
+    cc = 'all' if p['cc_count'] == ncoarse else f"coarse {p['cc_first']}-{p['cc_first'] + p['cc_count'] - 1}"
+    return dict(kind=kind, key=presto_queue.make_key(kind, r['night_date'], r['dir']) + '#' + hsh, station=CFG['station'],
+                night_date=r['night_date'], dir=r['dir'], id=r['id'], workdir=outdir, src=src, params=p, hash=hsh,
+                cmd=[os.path.join(HERE, 'seti_job.sh'), kind, outdir, src, site, CFG.get('barycentre_exe', ''),
+                     CFG.get('python', sys.executable), CFG.get('bliss_container', ''), str(p['maxplot']),
+                     '1' if p['keep'] else '0', '--'] + args,
+                detail=f"{os.path.basename(src)} · {'barycentred' if p['bary'] else 'topocentric'} · {cc} of {ncoarse} coarse channels"
+                       f" · |drift| {p['min_drift']:g}-{p['max_drift']:g} Hz/s · SNR >= {p['snr']:g}")
+
+
+def seti_outputs(outdir):
+    hits, dats = [], sorted(glob.glob(os.path.join(outdir, '*.dat')))
+    for dat in dats:
+        for line in open(dat, errors='replace'):
+            if line.startswith('#'): continue
+            c = line.split()
+            if len(c) >= 11:
+                try: hits.append(dict(drift=float(c[1]), snr=float(c[2]), freq=float(c[3]), fcorr=float(c[4]), coarse=int(float(c[10]))))
+                except ValueError: pass
+    # turboSETI reports SNR inf (or nan) in a coarse channel whose data are constant, e.g. all zeros (2025-08-27 B1508+55:
+    # coarse channel 411 of the .0000 is all zeros -> 2411 hits with SNR inf). json.dumps would write Infinity/NaN, which
+    # JSON.parse rejects, and they would fill the top of the ranking. They are counted and listed by coarse channel
+    # instead; the ranking (and seti_hits.py's hit_NNNN.png numbering) uses finite-SNR hits only.
+    bad = [h for h in hits if not math.isfinite(h['snr'])]
+    top = sorted((h for h in hits if math.isfinite(h['snr'])), key=lambda x: -x['snr'])
+    plots = []
+    for png in sorted(glob.glob(os.path.join(outdir, 'hit_*.png'))):
+        m = re.match(r'hit_(\d{4})\.png$', os.path.basename(png))
+        if m:
+            k = int(m.group(1)); plots.append(dict(path=png, rank=k, **(top[k] if k < len(top) else {})))
+    return {'summary': sorted(glob.glob(os.path.join(outdir, '*_hits.png'))), 'plots': plots, 'n_hits': len(hits),
+            'n_nonfinite': len(bad), 'nonfinite_coarse': sorted({h['coarse'] for h in bad}), 'hits': top[:500], 'dat': dats}
 
 
 # ---------------- TransientX ----------------
@@ -575,7 +681,7 @@ def spk_outputs(outdir):
 def run_flags():
     return {'presto': (bool(CFG.get('presto_enabled')), '' if CFG.get('presto_enabled') else f"PRESTO runs are disabled on {CFG['station']}"),
             'voltage': (bool(CFG.get('voltage_enabled')), '' if CFG.get('voltage_enabled') else f"filterbank generation is disabled on {CFG['station']}"),
-            'bliss': (bool(CFG.get('bliss_enabled')), '' if CFG.get('bliss_enabled') else (CFG.get('bliss_disabled_reason') or 'BLISS disabled')),
+            'bliss': seti_enabled('bliss'), 'turboseti': seti_enabled('turboseti'),
             'transientx': (bool(CFG.get('transientx_enabled')), '' if CFG.get('transientx_enabled') else f"TransientX runs are disabled on {CFG['station']}"),
             'spandak': (bool(CFG.get('spandak_enabled')), '' if CFG.get('spandak_enabled') else f"SPANDAK runs are disabled on {CFG['station']}")}
 
@@ -847,9 +953,10 @@ def pipeline_evidence(r, idx):
         if cands and not ev['transientx']: ev['transientx'] = cands[0]
         fcs = glob.glob(os.path.join(td, 'spandak', 'run_*', '*', 'FRBcand'))
         if fcs and not ev['spandak']: ev['spandak'] = fcs[0]
-    for bd in (os.path.join(d, 'bliss'), os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'], 'bliss')):
-        dats = glob.glob(bd + '/*.dat')
-        if dats and not ev['bliss']: ev['bliss'] = dats[0]
+    for td in (d, os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'])):
+        for k in SETI_KINDS:
+            dats = glob.glob(os.path.join(td, k, '*.dat')) + glob.glob(os.path.join(td, k, 'run_*', '*.dat'))
+            if dats and not ev[k]: ev[k] = dats[0]
     pm = os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'], 'folding')
     if not ev['presto'] and os.path.isdir(pm):
         pfds = glob.glob(pm + '/*.pfd')
@@ -1211,12 +1318,13 @@ class H(BaseHTTPRequestHandler):
             try:
                 req = json.loads(self.rfile.read(n))
                 kind = req.get('kind')
-                if kind not in ('voltage', 'bliss', 'transientx', 'spandak'): return self.err(400, 'unknown kind')
+                if kind not in ('voltage', 'transientx', 'spandak') + SETI_KINDS: return self.err(400, 'unknown kind')
                 r = find_row(req['night_date'], req['dir'])
                 if r is None: return self.err(404, 'scan not found')
-                if kind in ('transientx', 'spandak'):
+                if kind in ('transientx', 'spandak') + SETI_KINDS:
                     with _submit_lock:
-                        spec = (tx_spec if kind == 'transientx' else spk_spec)(r, req.get('params', {}))
+                        if kind in SETI_KINDS: spec = seti_spec(kind, r, req.get('params', {}))
+                        else: spec = (tx_spec if kind == 'transientx' else spk_spec)(r, req.get('params', {}))
                         job = presto_queue.submit(spec)
                     return self.send(200, json.dumps(presto_queue.status(spec['key']) or job).encode())
                 key = presto_queue.make_key(kind, r['night_date'], r['dir'])
@@ -1224,7 +1332,7 @@ class H(BaseHTTPRequestHandler):
                 if st and st['state'] in ('queued', 'running', 'done'):
                     return self.send(200, json.dumps(dict(st, note='already ' + st['state'])).encode())
                 with _submit_lock:
-                    spec = voltage_spec(r) if kind == 'voltage' else bliss_spec(r)
+                    spec = voltage_spec(r)
                     presto_queue.submit(spec)
                 return self.send(200, json.dumps(presto_queue.status(key)).encode())
             except ValueError as e:
@@ -1291,6 +1399,40 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, open(os.path.join(HERE, 'transientx.html'), 'rb').read(), 'text/html; charset=utf-8')
             if u.path in ('/spandak', '/spandak.html'):
                 return self.send(200, open(os.path.join(HERE, 'spandak.html'), 'rb').read(), 'text/html; charset=utf-8')
+            if u.path in ('/bliss', '/turboseti', '/seti.html'):
+                return self.send(200, open(os.path.join(HERE, 'seti.html'), 'rb').read(), 'text/html; charset=utf-8')
+            if u.path == '/api/seti/info':
+                kind = q.get('kind')
+                if kind not in SETI_KINDS: return self.err(400, 'kind must be bliss or turboseti')
+                r = find_row(q['night_date'], q['dir'])
+                if r is None: return self.err(404, 'scan not found')
+                info = {k: r[k] for k in ('station', 'night_date', 'id', 'dir', 'utc_start', 'status', 'bandpass_bug', 'ra_deg', 'dec_deg', 'fil_tobs_s')}
+                info.update(kind=kind, name=SETI_NAME[kind], defaults=SETI_DEFAULTS, limits=SETI_LIMITS, enabled=seti_enabled(kind),
+                            bary_site=CFG.get('bary_site', 'n'), device=seti_device(kind), free_tb=shutil.disk_usage(ROOT).free / 1e12)
+                try:
+                    src = seti_source(r); h = inventory.read_header(src)
+                    nint = (os.path.getsize(src) - h['hdrlen']) // (h['nchans'] * h['nbits'] // 8 * h.get('nifs', 1))
+                    shared = os.path.join(seti_work(r), 'seti')
+                    info.update(source=src, size_gb=os.path.getsize(src) / 1e9, nchans=h['nchans'], n_coarse=h['nchans'] // SETI_FINE,
+                                fch1=h['fch1'], foff_hz=h['foff'] * 1e6, tsamp=h['tsamp'], nint=nint,
+                                shared_h5=sorted(glob.glob(os.path.join(shared, '*.h5'))))
+                    if h['nchans'] % SETI_FINE: info['error'] = f"{h['nchans']} channels are not a multiple of {SETI_FINE}"
+                except ValueError as e:
+                    info.update(source='', error=str(e))
+                if kind == 'turboseti':          # the earlier study's .dat files for this pointing, if any
+                    sd = os.path.join(CFG.get('turboseti_root') or '/nonexistent', r['night_date'], r['id'])
+                    info['study'] = dict(dir=sd, dats=sorted(glob.glob(sd + '/*.dat')))
+                return self.send(200, json.dumps(info).encode())
+            if u.path == '/api/seti/runs':
+                kind = q.get('kind')
+                if kind not in SETI_KINDS: return self.err(400, 'kind must be bliss or turboseti')
+                pref = presto_queue.make_key(kind, q['night_date'], q['dir']) + '#'
+                runs = []
+                for j in sorted((j for j in presto_queue.all_jobs() if j['key'].startswith(pref)), key=lambda j: j['created'], reverse=True):
+                    st = presto_queue.status(j['key'])
+                    if st['id'] != j['id']: continue
+                    runs.append(dict(st, outputs=seti_outputs(j['workdir'])))
+                return self.send(200, json.dumps(runs).encode())
             if u.path == '/api/spk/info':
                 r = find_row(q['night_date'], q['dir'])
                 if r is None: return self.err(404, 'scan not found')
@@ -1413,8 +1555,9 @@ if __name__ == '__main__':
         threading.Thread(target=presto_queue.worker, args=('presto', CFG.get('presto_ncpus', 8)), daemon=True).start()
     if CFG.get('voltage_enabled'):
         threading.Thread(target=presto_queue.worker, args=('voltage', 0, voltage_gate), daemon=True).start()
-    if CFG.get('bliss_enabled'):
-        threading.Thread(target=presto_queue.worker, args=('bliss', 0), daemon=True).start()
+    for k in SETI_KINDS:
+        if seti_enabled(k)[0]:
+            threading.Thread(target=presto_queue.worker, args=(k, 0), daemon=True).start()
     if CFG.get('transientx_enabled'):
         threading.Thread(target=presto_queue.worker, args=('transientx', 0), daemon=True).start()
     if CFG.get('spandak_enabled'):

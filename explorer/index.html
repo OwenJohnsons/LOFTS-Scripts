@@ -226,12 +226,12 @@ a { color: var(--accent); }
 <script>
 const PIPES = [['bliss', 'BLISS'], ['spandak', 'SPANDAK'], ['blipss', 'BLIPSS'], ['transientx', 'transientX'], ['presto', 'PRESTO'], ['turboseti', 'turboSETI']];
 const PIPE_SRC = {
-  bliss: 'files named *bliss* or *.hits in the scan folder',
+  bliss: 'files named *bliss* or *.hits in the scan folder, or a .dat from an explorer BLISS run (bliss/run_*/)',
   spandak: 'files named *spandak* in the scan folder, or FRBcand from an explorer SPANDAK run (spandak/run_*/)',
   blipss: 'BLIPSS candidate CSV <ID>.rawspec.0002_cands.csv (IE: /datax2/oto/blipss_output/CSV_IRL), matched by ID',
   transientx: '*.cands in the scan folder or a subfolder',
   presto: '*rfifind.mask, *.pfd, *_ACCEL_*, *.singlepulse in the scan folder or a subfolder',
-  turboseti: '*.bary.*.dat in the scan folder, or /datax2/oto/split_filterbanks/<date>/<ID>/*.dat'
+  turboseti: '*.bary.*.dat in the scan folder, a .dat from an explorer turboSETI run (turboseti/run_*/), or /datax2/oto/split_filterbanks/<date>/<ID>/*.dat'
 };
 const COLS = [
   ['', null],
@@ -815,10 +815,8 @@ function fillDetail(td, r) {
           <table class="evid">${evid}</table>
           <div class="row-controls" style="margin-top:8px"><button class="runpresto txopen">Open TransientX window…</button><span class="note txnote"></span></div>
           <div class="row-controls" style="margin-top:8px"><button class="runpresto spkopen">Open SPANDAK window…</button><span class="note spknote"></span></div>
-          <div class="row-controls" style="margin-top:8px"><button class="runpresto runbtn" data-kind="bliss">Run BLISS (turboSETI-study parameters)</button><span class="runstat" data-kind="bliss"></span></div>
-          <div class="note">barycentre_seti -site n → fil2h5 → bliss_find_hits -s 10 -md -4 -MD 4 --nofilter-zero-drift over all coarse channels of the .0000 (lane-0 _diced file for bandpass-bug scans); same thresholds as the earlier turboSETI run (max_drift 4 Hz/s, min_drift 0, SNR 10, 412 coarse channels). Output: hits plot, frequency [MHz] vs drift rate [Hz/s], marker size = SNR.</div>
-          <pre class="prestolog runlog" data-kind="bliss" hidden></pre>
-          <div class="plots runplots" data-kind="bliss"></div>
+          <div class="row-controls" style="margin-top:8px"><button class="runpresto setiopen" data-kind="turboseti">Open turboSETI window…</button><span class="note setinote" data-kind="turboseti"></span></div>
+          <div class="row-controls" style="margin-top:8px"><button class="runpresto setiopen" data-kind="bliss">Open BLISS window…</button><span class="note setinote" data-kind="bliss"></span></div>
           <h3 style="font-weight:600;color:var(--muted);font-size:12px;margin-top:10px">Bandpass / waterfall plots</h3>
           ${plotsHTML(r)}
         </div>
@@ -1013,7 +1011,17 @@ function fillDetail(td, r) {
     b.onclick = () => window.open(`${r._base}/spandak?night_date=${encodeURIComponent(r.night_date)}&dir=${encodeURIComponent(r.dir)}`, '_blank', 'noopener'); }
   setupRunner(td, r, 'voltage', () => r.status !== 'unprocessed_real_voltages' ? 'no unprocessed voltages for this scan' :
     /in_progress/.test(r.flags) ? 'this scan is being processed now' : '');
-  setupRunner(td, r, 'bliss', () => (r.fil_files || []).some(f => f.product === '0000' && ['original', 'diced'].includes(f.variant)) ? '' : 'no usable .0000 filterbank');
+  td.querySelectorAll('.setiopen').forEach(b => {
+    const k = b.dataset.kind, n = td.querySelector(`.setinote[data-kind="${k}"]`);
+    const f0 = (r.fil_files || []).filter(f => f.product === '0000').map(f => f.variant);
+    const fl = (r._flags || {})[k];
+    const why = r._base === null ? `${r.station} is not connected` : (fl && !fl[0]) ? fl[1]
+      : r.bandpass_bug === 'BUGGED' ? (f0.includes('diced') ? '' : 'bandpass-bug scan without a _diced .0000 yet')
+      : f0.includes('original') ? '' : 'no .0000 filterbank';
+    b.disabled = !!why;
+    n.textContent = why ? ' ' + why : ' narrowband drift search of the .0000 (barycentred): set thresholds, drift range and coarse channels, launch and view hits in a new window';
+    b.onclick = () => window.open(`${r._base}/${k}?night_date=${encodeURIComponent(r.night_date)}&dir=${encodeURIComponent(r.dir)}`, '_blank', 'noopener');
+  });
 }
 
 // generic Run button: POST {base}/api/run {kind}, poll GET {base}/api/run?kind=... while queued/running

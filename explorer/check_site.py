@@ -3,7 +3,7 @@
 Read-only: it only stats paths, imports Python modules and asks `singularity --version`.
 
 For every path in the site file and every external tool a job needs, prints OK / MISSING, and for each
-job kind that the site file enables (presto, voltage, bliss, transientx) whether everything it needs is here.
+job kind that the site file enables (presto, voltage, bliss, turboseti, transientx, spandak) whether everything it needs is here.
 Usage: check_site.py [site.<STATION>.json]       (default: site.json)
 """
 import os, sys, json, glob, shutil, subprocess
@@ -41,9 +41,13 @@ py = c.get('python') or sys.executable
 check(f'python {py}', os.access(py, os.X_OK), ['*'], '' if c.get('python') else '(not set: serve.sh uses python3)')
 if os.access(py, os.X_OK):
     for mod, need in (('numpy', ['*']), ('psrqpy', ['presto', 'atnf']), ('astropy', ['presto']), ('slack_sdk', []), ('sigpyproc', ['spandak']),
-                      ('matplotlib', ['plots', 'transientx', 'bliss']), ('your', ['plots']), ('scienceplots', ['bliss'])):
+                      ('matplotlib', ['plots', 'transientx', 'bliss', 'turboseti']), ('your', ['plots']), ('scienceplots', ['bliss', 'turboseti']),
+                      ('blimpy', ['bliss', 'turboseti']), ('turbo_seti', ['turboseti'])):
         r = subprocess.run([py, '-c', f'import {mod}'], capture_output=True)
         check(f'python module {mod}', r.returncode == 0, need)
+    if c.get('turboseti_gpu'):          # turboSETI -g y: cupy must import and see a GPU
+        r = subprocess.run([py, '-c', 'import cupy; print(cupy.__version__, cupy.cuda.runtime.getDeviceCount())'], capture_output=True, text=True)
+        check(f"python module cupy (turboseti_gpu) {r.stdout.strip()}", r.returncode == 0, ['turboseti'])
 
 print('tools')
 check('singularity', bool(shutil.which('singularity')), ['presto', 'transientx', 'bliss'])
@@ -52,7 +56,10 @@ check(f'presto_container {pc}', os.path.isfile(pc), ['presto'], '' if c.get('pre
 tc = c.get('transientx_container') or D['transientx_container']
 check(f'transientx_container {tc}', os.path.isfile(tc), ['transientx'])
 check(f"bliss_container {c.get('bliss_container')}", os.path.isfile(c.get('bliss_container') or ''), ['bliss'])
-check(f"barycentre_exe {c.get('barycentre_exe')}", os.access(c.get('barycentre_exe') or '', os.X_OK), ['bliss'])
+check(f"barycentre_exe {c.get('barycentre_exe')}", os.access(c.get('barycentre_exe') or '', os.X_OK), ['bliss', 'turboseti'])
+for tool in ('fil2h5', 'turboSETI'):     # seti_job.sh runs them from the python's bin directory
+    check(f'{tool} next to {py}', os.access(os.path.join(os.path.dirname(py), tool), os.X_OK), ['bliss', 'turboseti'] if tool == 'fil2h5' else ['turboseti'])
+check('flock', bool(shutil.which('flock')), ['bliss', 'turboseti'])
 check('convert (ImageMagick)', bool(shutil.which('convert')), ['presto'])
 check(f'presto_container {pc} (heimdall, coincidencer, digifil for SPANDAK)', os.path.isfile(pc), ['spandak'])
 sp = c.get('spandak_script') or f'{root}/software/repos/SPANDAK_LOFTS/FRBsearching/SP_search_BL.py'
@@ -70,7 +77,7 @@ check(f'plot-bandpass.py {root}/LOFTS-Scripts/pipeline', os.path.isfile(f'{root}
 check('SLACK_API_TOKEN in environment', bool(os.environ.get('SLACK_API_TOKEN')), [], '(bandpass plots are not posted to Slack without it)')
 
 print('job kinds')
-for kind, key in (('presto', 'presto_enabled'), ('voltage', 'voltage_enabled'), ('bliss', 'bliss_enabled'), ('transientx', 'transientx_enabled'), ('spandak', 'spandak_enabled')):
+for kind, key in (('presto', 'presto_enabled'), ('voltage', 'voltage_enabled'), ('bliss', 'bliss_enabled'), ('turboseti', 'turboseti_enabled'), ('transientx', 'transientx_enabled'), ('spandak', 'spandak_enabled')):
     miss = bad.get(kind, []) + bad.get('*', [])
     state = 'enabled' if c.get(key) else 'disabled'
     verdict = 'ready' if not miss else 'NOT ready: ' + '; '.join(miss)
@@ -78,4 +85,4 @@ for kind, key in (('presto', 'presto_enabled'), ('voltage', 'voltage_enabled'), 
 for kind in ('atnf', 'plots'):
     miss = bad.get(kind, []) + bad.get('*', [])
     print(f"  {kind:<10} {'':<8} {'ready' if not miss else 'NOT ready: ' + '; '.join(miss)}")
-sys.exit(1 if bad.get('*') or any(bad.get(k) and c.get(f'{k}_enabled') for k in ('presto', 'voltage', 'bliss', 'transientx', 'spandak')) else 0)
+sys.exit(1 if bad.get('*') or any(bad.get(k) and c.get(f'{k}_enabled') for k in ('presto', 'voltage', 'bliss', 'turboseti', 'transientx', 'spandak')) else 0)

@@ -1,8 +1,8 @@
 # LOFTS explorer
 
 Localhost web viewer for the LOFTS survey: scan table with SIMBAD/SDSS fields, ATNF pulsars, waterfall
-plots, disk-usage pies, active jobs/history, and queued PRESTO folds, voltage generation, BLISS and
-TransientX runs. One server runs per station (IE613, SE607); the browser joins them.
+plots, disk-usage pies, active jobs/history, and queued PRESTO folds, voltage generation, and windows that queue BLISS, turboSETI,
+TransientX and SPANDAK runs. One server runs per station (IE613, SE607); the browser joins them.
 
 ## One code base, one config file per station
 
@@ -13,7 +13,7 @@ the IE613 value as the default, and gate a job kind with `<kind>_enabled` (+ an 
 
 Keys read from the site file (besides station names and data roots): `python`, `disks` (also the
 singularity bind list, `$LOFTS_BIND`), `presto_container`, `presto_ld_library_path`, `transientx_container`,
-`bliss_container`, `bliss_device`, `barycentre_exe`, `bary_site`, `udp_host`, `peers`, `state_dir`, `raid_prom` (RAID status file for the drive-health grid, default /var/run/prometheus/megacli.prom), `*_enabled`.
+`bliss_container`, `bliss_device`, `turboseti_gpu` (needs cupy in the site python: IE613 has cupy-cuda110 12.3.0 for its CUDA 11.0 toolkit; runs turboSETI `-g y -S n`, double precision as in the earlier study), `barycentre_exe`, `bary_site`, `udp_host`, `peers`, `state_dir`, `raid_prom` (RAID status file for the drive-health grid, default /var/run/prometheus/megacli.prom), `*_enabled`.
 
 ## Deploy / update a station (code from git, data outside it)
 

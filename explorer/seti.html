@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Narrowband Search</title>
+<style>
+/* dark theme always, same tokens as transientx.html / spandak.html */
+:root { color-scheme: dark; --bg: #121212; --panel: #191919; --text: #efefef; --muted: #9c9c9c; --line: #2e2e2e;
+          --accent: #338ced; --ok: #4cc26b; --warn: #f0a14a; --bad: #ff6b6b; --chip: #262626; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+header { padding: 14px 18px; background: var(--panel); border-bottom: 1px solid var(--line); }
+h1 { font-size: 17px; margin: 0 0 2px; } h2 { font-size: 14px; margin: 0 0 8px; } h3 { font-size: 13px; margin: 10px 0 6px; }
+.note { color: var(--muted); font-size: 12px; }
+main { padding: 14px 18px 40px; display: grid; grid-template-columns: minmax(320px, 480px) minmax(0, 1fr); gap: 14px; align-items: start; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+.leftcol { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-width: 0; }
+.field { display: grid; grid-template-columns: 160px 1fr; gap: 8px; align-items: center; margin: 6px 0; }
+.field label { color: var(--muted); }
+.field code { font-size: 11px; color: var(--muted); }
+input, button, select { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+input[type=number] { width: 110px; }
+input[type=range] { width: 100%; accent-color: var(--accent); padding: 0; border: 0; }
+.range { display: grid; grid-template-columns: 1fr 110px; gap: 8px; align-items: center; }
+.rangebox { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 10px 0; }
+.rangebox .lab { font-weight: 600; margin-bottom: 4px; }
+button.go { font-weight: 650; padding: 6px 14px; border-color: var(--accent); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+pre { font-size: 11px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; overflow: auto; white-space: pre-wrap; word-break: break-all; margin: 6px 0; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; }
+th, td { text-align: left; padding: 3px 8px 3px 0; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 600; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.run { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-bottom: 12px; }
+.state-done { color: var(--ok); font-weight: 650; } .state-failed { color: var(--bad); font-weight: 650; }
+.state-running, .state-queued { color: var(--accent); font-weight: 650; }
+.figs { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; }
+figure { margin: 0; border: 1px solid var(--line); border-radius: 6px; padding: 4px; background: var(--panel); }
+figure img { width: 100%; display: block; background: #fff; border-radius: 4px; }
+figcaption { font-size: 11px; color: var(--muted); margin-top: 3px; }
+.summary img { width: 100%; background: #fff; border-radius: 6px; border: 1px solid var(--line); }
+.err { color: var(--bad); } .warn { color: var(--warn); }
+details summary { cursor: pointer; color: var(--muted); }
+.candtab { max-height: 300px; overflow: auto; }
+.only-bliss, .only-turboseti { display: none; }
+body.bliss .only-bliss, body.turboseti .only-turboseti { display: grid; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Narrowband search</h1>
+  <div id="scan" class="note">Loading…</div>
+</header>
+<main>
+  <div class="leftcol">
+  <section class="card" aria-label="Settings">
+    <h2>Settings</h2>
+    <div class="note" id="src"></div>
+    <div class="field"><label for="bary">Barycentre first</label><span><label><input type="checkbox" id="bary"> <code id="barycode">barycentre_seti -site</code></label></span></div>
+    <div class="field"><label for="snr">SNR threshold</label><span><input type="number" id="snr" step="1"> <code id="snrcode"></code></span></div>
+    <div class="rangebox">
+      <div class="lab">Drift rate [Hz/s] <span class="note" id="driftcode"></span></div>
+      <div class="range"><input type="range" id="max_driftR" min="0.1" max="20" step="0.1" aria-label="Maximum drift slider"><input type="number" id="max_drift" step="0.1" aria-label="Maximum absolute drift rate"></div>
+      <div class="field only-turboseti"><label for="min_drift">Minimum |drift|</label><span><input type="number" id="min_drift" step="0.01"> <code>-m</code> <span class="note">0 keeps zero-drift hits</span></span></div>
+      <div class="field only-bliss"><label for="zero_drift">Keep zero-drift hits</label><span><label><input type="checkbox" id="zero_drift"> <code id="zdcode"></code></label></span></div>
+      <div class="note" id="driftinfo"></div>
+    </div>
+    <div class="rangebox">
+      <div class="lab">Coarse channels <span class="note" id="cccode"></span></div>
+      <div class="field"><label for="cc_first">First</label><span><input type="number" id="cc_first" step="1"></span></div>
+      <div class="field"><label for="cc_count">How many</label><span><input type="number" id="cc_count" step="1"> <span class="note">0 = all</span></span></div>
+      <div class="note" id="ccinfo"></div>
+    </div>
+    <div class="field only-turboseti"><label for="nparallel">Parallel partitions</label><span><input type="number" id="nparallel" step="1"> <code>-p</code> <span class="note">dask, CPU</span></span></div>
+    <div class="field"><label for="maxplot">Hits to plot</label><span><input type="number" id="maxplot" step="1"> <span class="note">highest SNR first</span></span></div>
+    <div class="field"><label for="keep">Keep the .h5</label><span><label><input type="checkbox" id="keep"> <span class="note" id="keepinfo"></span></label></span></div>
+    <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
+      <button class="go" id="go">Launch</button><button id="reset">Reset to defaults</button>
+    </div>
+    <div id="gostat" class="note" style="margin-top:6px"></div>
+    <h3>Command</h3>
+    <pre id="cmd"></pre>
+    <div class="note" id="about"></div>
+  </section>
+  <section class="card only-turboseti" style="display:none" id="studycard" aria-label="Earlier turboSETI study">
+    <h2>Earlier turboSETI study</h2>
+    <div class="note" id="study"></div>
+  </section>
+  </div>
+  <section class="card" aria-label="Runs">
+    <h2>Runs for this scan</h2>
+    <div class="note">Hits plot (frequency against drift rate, marker size = SNR), the hit table, and the dynamic spectrum around each of the highest-SNR hits with the reported drift drawn dashed. Refreshes every 15 s while a run is queued or running.</div>
+    <div id="runs" style="margin-top:10px"></div>
+  </section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const P = new URLSearchParams(location.search);
+const night = P.get('night_date'), dir = P.get('dir');
+const KIND = location.pathname.replace(/^\/|\.html$/g, '') === 'bliss' ? 'bliss' : (P.get('kind') === 'bliss' ? 'bliss' : 'turboseti');
+const NUM = ['snr', 'max_drift', 'min_drift', 'cc_first', 'cc_count', 'nparallel', 'maxplot'];
+const BOOL = ['bary', 'zero_drift', 'keep'];
+let info = null, timer = null;
+document.body.classList.add(KIND);
+
+async function getJSON(u) { const r = await fetch(u); const j = await r.json(); if (!r.ok || j.error && !j.station) throw new Error(j.error || r.status); return j; }
+const q = () => `kind=${KIND}&night_date=${encodeURIComponent(night)}&dir=${encodeURIComponent(dir)}`;
+
+function params() {
+  const p = {}; NUM.forEach(k => p[k] = parseFloat($('#' + k).value)); BOOL.forEach(k => p[k] = $('#' + k).checked);
+  if (KIND === 'bliss') { p.min_drift = 0; p.nparallel = 1; } else p.zero_drift = p.min_drift === 0;
+  return p;
+}
+function setDefaults() {
+  const d = info.defaults;
+  NUM.forEach(k => $('#' + k).value = d[k]); BOOL.forEach(k => $('#' + k).checked = d[k]);
+  $('#max_driftR').value = d.max_drift; update();
+}
+function coarse(p) {       // [first, count] as the server will use them
+  const n = info.n_coarse || 0, first = Math.min(p.cc_first, Math.max(n - 1, 0));
+  const count = (p.cc_count === 0 || first + p.cc_count > n) ? n - first : p.cc_count;
+  return [first, count];
+}
+function args(p) {
+  const n = info.n_coarse || 0, [f, c] = coarse(p);
+  if (KIND === 'turboseti') {
+    let a = `-M ${p.max_drift} -m ${p.min_drift} -s ${p.snr} -n ${n} -g ${info.device === 'GPU' ? 'y -S n' : 'n'}`;
+    if (p.nparallel > 1) a += ` -p ${p.nparallel}`;
+    if (c < n) a += ` -c ${c <= 6 ? Array.from({ length: c }, (_, i) => f + i).join(',') : `${f},${f + 1},…,${f + c - 1}`}`;
+    return a;
+  }
+  return `-d ${info.device} -s ${p.snr} -md ${-p.max_drift} -MD ${p.max_drift} -c ${f} --number-coarse ${c} --nchan-per-coarse 65536 ${p.zero_drift ? '--nofilter-zero-drift' : '--filter-zero-drift'}`;
+}
+function command(p) {
+  const base = (info.source || '<.0000>').split('/').pop().replace(/\.fil$/, ''), name = p.bary ? base.replace('rawspec', 'bary') : base;
+  const lines = [];
+  if (p.bary) lines.push(`barycentre_seti ${base}.fil -site ${info.bary_site} -verbose > seti/${name}.fil`);
+  lines.push(`fil2h5 ${p.bary ? 'seti/' + name : base}.fil   -> seti/${name}.h5${p.bary ? '   (then the barycentred .fil is removed)' : ''}`);
+  lines.push(KIND === 'turboseti' ? `turboSETI seti/${name}.h5 -o <run dir>/ ${args(p)}` : `bliss_find_hits seti/${name}.h5 ${args(p)} -o <run dir>/${name}.dat dat`);
+  lines.push(`seti_hits.py <run dir>/${name}.dat seti/${name}.h5 <run dir> ${p.maxplot}`);
+  if (!p.keep) lines.push(`rm seti/${name}.h5   (unless another job is reading it)`);
+  return lines.join('\n');
+}
+function validate(p) {
+  for (const k of NUM) { const [lo, hi] = info.limits[k]; if (!(p[k] >= lo && p[k] <= hi)) return `${k} must be between ${lo} and ${hi}`; }
+  if (KIND === 'turboseti' && !(p.min_drift < p.max_drift)) return 'minimum drift must be below maximum drift';
+  if (info.n_coarse && p.cc_first >= info.n_coarse) return `first coarse channel must be below ${info.n_coarse}`;
+  return '';
+}
+function update() {
+  const p = params(), bad = validate(p);
+  $('#cmd').textContent = command(p);
+  if (info.nchans) {
+    const tobs = info.nint * info.tsamp, dfh = Math.abs(info.foff_hz), res = dfh / tobs, [f, c] = coarse(p);
+    const cw = dfh * 65536 / 1e6, dir1 = Math.sign(info.foff_hz), flo = info.fch1 + f * cw * dir1, fhi = flo + c * cw * dir1;   // MHz, from the input header (before barycentring)
+    $('#driftinfo').textContent = `${info.nint} spectra of ${info.tsamp.toFixed(2)} s (${(tobs / 60).toFixed(1)} min), ${dfh.toFixed(3)} Hz channels: one-channel drift over the scan = ${res.toFixed(4)} Hz/s, so ±${p.max_drift} Hz/s spans ±${Math.round(p.max_drift / res)} channels.`;
+    $('#ccinfo').textContent = `${c} of ${info.n_coarse} coarse channels of ${(cw * 1e3).toFixed(1)} kHz (${info.nchans / info.n_coarse} fine channels each): ${Math.min(flo, fhi).toFixed(3)}–${Math.max(flo, fhi).toFixed(3)} MHz.`;
+  }
+  $('#keepinfo').textContent = `seti/*.h5 (about ${info.size_gb ? (0.75 * info.size_gb).toFixed(0) : '?'} GB, size of the input × ~0.75 after HDF5 compression) is kept for later runs; otherwise it is removed after this run and rebuilt next time · ${info.free_tb.toFixed(1)} TB free`;
+  $('#go').disabled = !!bad || !info.source || !!info.error || !info.enabled[0];
+  $('#gostat').innerHTML = bad ? `<span class="err">${esc(bad)}</span>` : (!info.enabled[0] ? `<span class="warn">${esc(info.enabled[1])}</span>` : info.error ? `<span class="err">${esc(info.error)}</span>` : '');
+}
+async function launch() {
+  $('#go').disabled = true; $('#gostat').textContent = 'submitting…';
+  try {
+    const r = await fetch('/api/run', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: KIND, night_date: night, dir, params: params() }) });
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    $('#gostat').innerHTML = `${esc(j.state)}${j.note ? ' (' + esc(j.note) + ')' : ''}${j.position ? ' · position ' + j.position : ''}`;
+    loadRuns();
+  } catch (e) { $('#gostat').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  finally { update(); }
+}
+function fig(p, cap) {
+  const u = `/file?p=${encodeURIComponent(p)}`;
+  return `<figure><a href="${u}" target="_blank" rel="noopener"><img loading="lazy" src="${u}" alt="${esc(cap)}"></a><figcaption>${esc(cap)}</figcaption></figure>`;
+}
+const when = s => esc((s || '').replace('T', ' ').replace('Z', ' UTC'));
+async function loadRuns() {
+  clearTimeout(timer);
+  let runs = [];
+  try { runs = await getJSON(`/api/seti/runs?${q()}`); }
+  catch (e) { $('#runs').innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  $('#runs').innerHTML = runs.map(j => {
+    const o = j.outputs, p = j.params, [f, c] = [p.cc_first, p.cc_count];
+    const plots = o.plots.map(h => fig(h.path, `#${h.rank + 1}${h.snr != null ? ` · SNR ${h.snr.toFixed(1)} · ${h.drift >= 0 ? '+' : ''}${h.drift.toFixed(4)} Hz/s · ${h.freq.toFixed(6)} MHz` : ''}`)).join('');
+    return `<div class="run">
+      <div><span class="state-${esc(j.state)}">${esc(j.state)}</span>${j.position ? ` (position ${j.position})` : ''}${j.step ? ' · ' + esc(j.step) : ''}
+        <span class="note">· run ${esc(j.hash)} · submitted ${when(j.created)}${j.finished ? ' · finished ' + when(j.finished) : ''}</span></div>
+      <div class="note">${p.bary ? 'barycentred' : 'topocentric'}${p.device ? ' · ' + esc(p.device) : ''} · SNR ≥ ${p.snr} · |drift| ${p.min_drift}–${p.max_drift} Hz/s${KIND === 'bliss' ? (p.zero_drift ? ' · zero drift kept' : ' · zero drift removed') : ''} · coarse ${f}–${f + c - 1} · ${o.n_hits} hits</div>
+      ${o.n_nonfinite ? `<div class="note">${o.n_nonfinite} hit(s) with SNR inf/nan (constant data, e.g. all zeros) in coarse channel(s) ${o.nonfinite_coarse.join(', ')}: left out of the table and plots, still in the .dat.</div>` : ''}
+      ${j.log_tail && j.state !== 'done' ? `<pre>${esc(j.log_tail)}</pre>` : ''}
+      ${o.summary.length ? `<h3>Hits</h3><div class="summary">${o.summary.map(s => `<a href="/file?p=${encodeURIComponent(s)}" target="_blank" rel="noopener"><img src="/file?p=${encodeURIComponent(s)}" alt="Hits: frequency against drift rate"></a>`).join('')}</div>` : ''}
+      ${o.n_hits ? `<details${o.n_hits <= 30 ? ' open' : ''}><summary>${o.n_hits} hit(s)${o.n_hits - (o.n_nonfinite || 0) > 500 ? ', the 500 highest finite SNR shown' : ''} · ${o.dat.map(d => `<a href="/file?p=${encodeURIComponent(d)}" target="_blank" rel="noopener">${esc(d.split('/').pop())}</a>`).join(' ')}</summary><div class="candtab"><table><thead><tr><th>SNR</th><th>Drift [Hz/s]</th><th>Frequency [MHz]</th><th>Corrected [MHz]</th><th>Coarse ch</th></tr></thead><tbody>${
+        o.hits.map(h => `<tr><td class="num">${h.snr.toFixed(1)}</td><td class="num">${h.drift.toFixed(4)}</td><td class="num">${h.freq.toFixed(6)}</td><td class="num">${h.fcorr.toFixed(6)}</td><td class="num">${h.coarse}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
+      ${plots ? `<h3>Highest-SNR hits</h3><div class="figs">${plots}</div>` : (j.state === 'done' ? '<div class="note">No hit plots.</div>' : '')}
+    </div>`;
+  }).join('') || `<div class="note">No ${esc(info.name)} runs for this scan yet.</div>`;
+  if (runs.some(j => j.state === 'queued' || j.state === 'running')) timer = setTimeout(loadRuns, 15000);
+}
+
+(async () => {
+  if (!night || !dir) { $('#scan').innerHTML = '<span class="err">Open this window from a scan in the explorer.</span>'; return; }
+  try { info = await getJSON(`/api/seti/info?${q()}`); }
+  catch (e) { $('#scan').innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+  document.title = `${info.name} · ${info.id}`;
+  $('#title').textContent = `${info.name} narrowband search`;
+  $('#go').textContent = `Launch ${info.name}`;
+  $('#scan').textContent = `${info.station} · ${info.id} · night ${info.night_date} · start ${info.utc_start || '?'} UTC · status ${info.status}${info.bandpass_bug === 'BUGGED' ? ' · bandpass bug: lane-0 _diced .0000 used' : ''}`;
+  $('#src').innerHTML = info.source ? `Input: <code>${esc(info.source)}</code> · ${info.size_gb.toFixed(1)} GB · ${info.nchans} channels · ${info.n_coarse} coarse${info.shared_h5.length ? ` · kept .h5 from an earlier run: ${info.shared_h5.map(h => `<code>${esc(h.split('/').pop())}</code>`).join(', ')}` : ''}` : `<span class="err">${esc(info.error || 'no input file')}</span>`;
+  $('#barycode').textContent = `barycentre_seti -site ${info.bary_site}`;
+  $('#snrcode').textContent = '-s';
+  $('#driftcode').textContent = KIND === 'turboseti' ? '(turboSETI -M: |drift| ≤ max)' : '(bliss_find_hits -md −max -MD max)';
+  $('#zdcode').textContent = '--nofilter-zero-drift';
+  $('#cccode').textContent = KIND === 'turboseti' ? '(turboSETI -n, -c list)' : '(bliss_find_hits -c, --number-coarse)';
+  $('#about').innerHTML = (KIND === 'turboseti'
+    ? `turboSETI ${'(' + info.device + ')'}. Defaults are the earlier turboSETI study's: barycentre_seti, max drift 4 Hz/s, min drift 0, SNR 10, one coarse channel per 65536 fine channels (412 for a full .0000). Differences from the study: the whole .0000 is searched as one file (the study split it into 10 parts in time), and this turboSETI runs on the ${info.device} (the study's logs say gpu_backend=True).`
+    : `BLISS on ${esc(info.device)}. Defaults match the earlier turboSETI study (max |drift| 4 Hz/s, zero-drift hits kept as turboSETI min_drift 0 does, SNR 10, barycentred). BLISS has no minimum drift.`)
+    + ` The searched .h5 is shared between BLISS and turboSETI runs on this scan (<code>seti/</code>). Runs are queued one at a time per pipeline; launching the same settings again returns the existing run.`;
+  if (KIND === 'turboseti') {
+    $('#studycard').style.display = '';
+    const s = info.study || {};
+    $('#study').innerHTML = s.dats && s.dats.length ? `${s.dats.length} .dat file(s) in <code>${esc(s.dir)}</code>: ${s.dats.map(d => `<a href="/file?p=${encodeURIComponent(d)}" target="_blank" rel="noopener">${esc(d.split('/').pop())}</a>`).join(', ')}` : 'This pointing is not in the earlier study.';
+  }
+  setDefaults();
+  $('#max_driftR').addEventListener('input', () => { $('#max_drift').value = $('#max_driftR').value; update(); });
+  $('#max_drift').addEventListener('input', () => { $('#max_driftR').value = $('#max_drift').value; update(); });
+  NUM.concat(BOOL).forEach(k => $('#' + k).addEventListener('input', update));
+  $('#go').onclick = launch; $('#reset').onclick = setDefaults;
+  loadRuns();
+})();
+</script>
+</body>
+</html>

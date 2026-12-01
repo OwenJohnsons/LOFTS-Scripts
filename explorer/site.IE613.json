@@ -37,6 +37,8 @@
   "beam_fwhm_deg": 2.59,
   "voltage_enabled": true,
   "voltage_min_free_tb": 2.5,
+  "turboseti_enabled": true,
+  "turboseti_gpu": true,
   "bliss_enabled": false,
   "bliss_disabled_reason": "BLISS on IE613 (/usr/local/bin/bliss.sif) is a CPU-only build: bliss_find_hits links no CUDA libraries, so -d cuda:0 fails (\"invalid cuda device\") and CPU mode is too slow (>5 min for one coarse channel). Needs a CUDA build of BLISS.",
   "bliss_container": "/usr/local/bin/bliss.sif",
