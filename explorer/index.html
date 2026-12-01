@@ -46,6 +46,12 @@ svg text { fill: var(--muted); font-size: 11px; font-family: inherit; }
 svg .lab { fill: var(--text); }
 #tip { position: fixed; pointer-events: none; z-index: 50; background: var(--panel); color: var(--text); border: 1px solid var(--line);
   box-shadow: 0 4px 14px rgba(0,0,0,.18); border-radius: 6px; padding: 6px 8px; font-size: 12px; display: none; max-width: 340px; }
+.stgroups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; align-items: start; }
+@media (max-width: 900px) { .stgroups { grid-template-columns: 1fr; } }
+.stcol { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 10px; }
+.stcol > h2.sthead { font-size: 15px; margin: 0; }
+.stcol > div:empty { display: none; }
+.stcol .stack { display: flex; flex-direction: column; gap: 10px; }
 .sys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
 @media (max-width: 900px) { .sys { grid-template-columns: 1fr; } }
 .meters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
@@ -159,9 +165,7 @@ a { color: var(--accent); }
 </header>
 <main>
   <section aria-label="Progress summary">
-    <div class="sys" id="sys"></div>
-    <div class="pies" id="pies"></div>
-    <div class="rhealth" id="health" aria-label="Disk drive health"></div>
+    <div class="stgroups" id="stgroups" aria-label="Computer and disk status, one column per station"></div>
     <div class="tiles" id="tiles"></div>
     <div class="charts">
       <div class="card">
@@ -442,8 +446,22 @@ function meter(label, pct, value, sub) {
     <div class="bar" role="progressbar" aria-label="${label}" aria-valuenow="${Math.round(pct)}" aria-valuemin="0" aria-valuemax="100"><span class="${c}" style="width:${Math.min(100, Math.max(0, pct)).toFixed(1)}%"></span></div>
     <div class="note">${sub}</div></div>`;
 }
+function stSlot(name, kind) {   // per-station column: system card, disk cards, drive-health grid
+  const root = $('#stgroups');
+  let col = [...root.children].find(c => c.dataset.st === name);
+  if (!col) {
+    col = document.createElement('div'); col.className = 'stcol'; col.dataset.st = name;
+    col.innerHTML = `<h2 class="sthead">${esc(name)}</h2><div data-k="sys"></div><div data-k="pies" class="stack"></div><div data-k="health"></div>`;
+    root.appendChild(col);
+    [...root.children].sort((a, b) => a.dataset.st.localeCompare(b.dataset.st)).forEach(c => root.appendChild(c));
+  }
+  return col.querySelector(`[data-k="${kind}"]`);
+}
 function renderSys() {
-  $('#sys').innerHTML = Object.entries(stations).sort().map(([name, s]) => {
+  Object.entries(stations).sort().forEach(([name, s]) => stSlot(name, 'sys').innerHTML = sysCard(name, s));
+}
+function sysCard(name, s) {
+  {
     const y = s.sys;
     if (!y) return `<div class="card"><h2>${esc(name)} system</h2><div class="note">${s.mode === 'live' ? 'Could not read system status.' : 'Not connected, so CPU, RAM and GPU cannot be shown.'}</div></div>`;
     const c = y.cpu, r = y.ram, used = r.total - r.available, rp = 100 * used / (r.total || 1);
@@ -463,11 +481,18 @@ function renderSys() {
                 : meter(`Disk ${esc(h.disk)}`, 0, 'n/a', 'activity not available'));
     });
     return `<div class="card"><h2>${esc(name)} system <span class="note">· checked ${hhmm(y.utc)}</span></h2><div class="meters">${ms.join('')}</div></div>`;
-  }).join('');
+  }
 }
 function renderDisks() {
-  const cards = [];
-  Object.entries(stations).sort().forEach(([name, s]) => (s.disk || []).forEach((d, di) => {
+  Object.entries(stations).sort().forEach(([name, s]) => {
+    const cards = [], el = stSlot(name, 'pies');
+    renderDiskCards(name, s, cards);
+    el.innerHTML = cards.join('');
+    el.onmousemove = pieTip; el.onmouseleave = hideTip;
+  });
+}
+function renderDiskCards(name, s, cards) {
+  (s.disk || []).forEach((d, di) => {
     const vals = DISK_CATS.map(([k]) => k === 'Non-LOFTS data' ? d.non_lofts : k === 'Free' ? d.free : (d.categories[k] || 0));
     const tot = vals.reduce((a, b) => a + b, 0) || 1;
     let a = 0, arcs = '';
@@ -482,23 +507,30 @@ function renderDisks() {
     const rowsT = DISK_CATS.map(([k, c], i) => vals[i] > 0 ? `<tr><td><i style="background:var(${c})"></i>${k}</td><td class="num">${TB(vals[i])}</td><td class="num">${(100 * vals[i] / tot).toFixed(1)}%</td></tr>` : '').join('');
     cards.push(`<div class="card"><h2>${esc(name)} ${esc(d.disk)} <span class="note">${TB(d.used + d.free)} · ${TB(d.free)} free${s.mode === 'cached' ? ' · cached ' + hhmm(s.asof) : ''}</span></h2>
       <div class="pie"><svg viewBox="0 0 170 170" role="img" aria-label="Disk usage breakdown for ${esc(name)} ${esc(d.disk)}">${arcs}</svg><table>${rowsT}</table></div>${healthLine(s, d.disk)}</div>`);
-  }));
-  $('#pies').innerHTML = cards.join('');
-  $('#pies').onmousemove = e => {
+  });
+}
+function pieTip(e) {
+  {
     const t = e.target.closest('path[data-ci]'); if (!t) return hideTip();
     const d = stations[t.dataset.st].disk[+t.dataset.di], [k] = DISK_CATS[+t.dataset.ci];
     const v = k === 'Non-LOFTS data' ? d.non_lofts : k === 'Free' ? d.free : d.categories[k];
     const det = d.detail[k] ? '<br>' + Object.entries(d.detail[k]).map(([n, b]) => `${esc(n)}: ${TB(b)}`).join('<br>') : '';
     const what = k === 'Non-LOFTS data' ? '<br><span class="note">used space not attributed to LOFTS files</span>' : '';
     showTip(e, `<b>${k}</b>: ${TB(v)}${det}${what}`);
-  };
-  $('#pies').onmouseleave = hideTip;
+  }
 }
 
 // ---------- drive health (RAID controller status file, see server.py disk_health) ----------
 function renderHealth() {
-  const cards = [];
   Object.entries(stations).sort().forEach(([name, s]) => {
+    const cards = [], el = stSlot(name, 'health');
+    renderHealthStation(name, s, cards);
+    el.innerHTML = cards.join('');
+    el.onmousemove = healthTip; el.onmouseleave = hideTip;
+  });
+}
+function renderHealthStation(name, s, cards) {
+  {
     const h = s.health;
     if (!h) return;
     if (!h.available) { cards.push(`<div class="card"><h2>${esc(name)} drive health</h2><div class="note">${esc(h.reason || 'not available')}</div></div>`); return; }
@@ -511,18 +543,17 @@ function renderHealth() {
       <div class="hsum hleg"><span><i style="background:var(--ok)"></i>Good: ${dr.length - nb}</span><span${nb ? ' class="bad"' : ''}><i style="background:var(--bad)"></i>Bad: ${nb}</span>${vd}${pd}</div>
       <div class="hgrid">${cells}</div>
       <div class="note">Slot number and temperature per drive. Bad = not Online, SMART alert, or predictive-failure count &gt; 0. Hover a drive for details.</div></div>`);
-  });
-  const el = $('#health');
-  el.innerHTML = cards.join('');
-  el.onmousemove = e => {
+  }
+}
+function healthTip(e) {
+  {
     const t = e.target.closest('.hcell'); if (!t) return hideTip();
     const d = stations[t.dataset.st].health.drives[+t.dataset.i];
     showTip(e, `<b>Slot ${d.slot}</b> (enclosure ${d.enclosure}) · <b>${d.ok ? 'Good' : 'Bad'}</b>${d.why.length ? '<br>' + esc(d.why.join('; ')) : ''}
       <br>State: ${d.online ? 'Online, spun up' : 'not Online'}${d.disk_group != null ? ' · disk group ' + d.disk_group : ' · in no disk group'}
       <br>Size: ${d.size_tb} TB · Temperature: ${d.temp_c != null ? d.temp_c + ' °C' : 'n/a'}
       <br>Errors: media ${d.err_media}, other ${d.err_other}, predictive ${d.err_predictive} · SMART alert: ${d.smart_alert ? 'yes' : 'no'}`);
-  };
-  el.onmouseleave = hideTip;
+  }
 }
 
 function fillFilters() {
