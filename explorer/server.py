@@ -13,7 +13,7 @@ Only coordinates are sent to external services. Binds to 127.0.0.1 only; view it
 Cross-origin requests are accepted only from http://localhost:<port> / http://127.0.0.1:<port> pages.
 Usage: python server.py [--port N]   (default: "port" in the site file, else 8765)
 """
-import os, re, csv, glob, json, time, shutil, hashlib, argparse, threading, datetime, subprocess
+import os, re, sys, csv, glob, json, time, shutil, hashlib, argparse, threading, datetime, subprocess
 import urllib.parse, urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -30,6 +30,9 @@ ROOT = CFG['lofts_root']
 # can run straight from a git checkout (LOFTS-Scripts/explorer) and be updated with `git pull`.
 STATE_DIR = CFG.get('state_dir') or f'{ROOT}/explorer'
 os.environ['LOFTS_STATE'] = STATE_DIR
+# Job scripts call bare `python` (e.g. plot-bandpass.py in filterbank-gen-lofts.sh); the server's own PATH
+# can put /usr/bin/python (2.7) first, so voltage jobs get the site python's bin dir at the front of PATH (see presto_queue._run).
+os.environ['LOFTS_PYBIN'] = os.path.dirname(CFG.get('python') or sys.executable)
 CACHE = os.path.join(STATE_DIR, 'cache')
 PEERS = os.path.join(CACHE, 'peers')
 MIRROR = os.path.join(STATE_DIR, 'plots')        # plots made by plot_missing.py for non-writable scan dirs

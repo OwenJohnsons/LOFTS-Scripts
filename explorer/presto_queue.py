@@ -121,9 +121,14 @@ def _last_step(log):
 
 def _finish(j, rc=None):
     txt = open(j['log'], errors='replace').read() if os.path.exists(j['log']) else ''
+    if rc is None:                          # process outlived the server that started it: read the exit line
+        e = re.findall(r'^# exit rc=(\d+)$', txt, re.M)
+        if e: rc = int(e[-1])
     if rc is not None:
         ok = rc == 0
-    else:                                   # process ended while the server was down: judge from the log
+    elif kind_of(j) == 'voltage':           # older jobs without the exit line: filterbank-gen-lofts.sh ends in
+        ok = '===== Script finished at' in txt  # `} | tee`, so it exits 0 whenever it reaches its last line
+    else:
         m = re.findall(r'^DONE(?: folds_failed=(\d+))?', txt, re.M)
         ok = bool(m) and m[-1] in ('', '0')
     _update(j['id'], state='done' if ok else 'failed', finished=_now(), rc=rc, step=_last_step(j['log']), pid=None)
@@ -137,10 +142,15 @@ def _cmd(j, ncpus):
 
 def _run(j, ncpus):
     _update(j['id'], state='running', started=_now(), step='starting')
-    args = ['nice', '-n', '10', 'ionice', '-c2', '-n7'] + _cmd(j, ncpus)
+    cmd = ['nice', '-n', '10', 'ionice', '-c2', '-n7'] + _cmd(j, ncpus)
+    # the wrapper writes the exit code to the log, so a job that outlives a server restart is still judged right
+    args = ['bash', '-c', '"$@"; rc=$?; echo "# exit rc=$rc"; exit $rc', 'job'] + cmd
+    env = dict(os.environ)
+    if kind_of(j) == 'voltage' and os.environ.get('LOFTS_PYBIN'):   # container jobs keep the server's PATH
+        env['PATH'] = os.environ['LOFTS_PYBIN'] + os.pathsep + env.get('PATH', '')
     with open(j['log'], 'a') as log:
-        log.write(f"# {_now()} {' '.join(args)}\n"); log.flush()
-        p = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd=j.get('cwd') or None)
+        log.write(f"# {_now()} {' '.join(cmd)}\n"); log.flush()
+        p = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd=j.get('cwd') or None, env=env)
     _update(j['id'], pid=p.pid)
     while p.poll() is None:
         time.sleep(5)
