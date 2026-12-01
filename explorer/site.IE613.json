@@ -45,6 +45,7 @@
   "bary_site": "n",
   "python": "/home/owen/.conda/envs/IATP38/bin/python",
   "transientx_enabled": true,
+  "spandak_enabled": true,
   "transientx_container": "/datax2/projects/LOFTS/software/transientX.sif",
   "udp_host": "blc00.bl.pvt",
   "presto_container": "/datax2/obs/singularity/pulsar-gpu-dsp_latest.simg",

@@ -40,7 +40,7 @@ print('python')
 py = c.get('python') or sys.executable
 check(f'python {py}', os.access(py, os.X_OK), ['*'], '' if c.get('python') else '(not set: serve.sh uses python3)')
 if os.access(py, os.X_OK):
-    for mod, need in (('numpy', ['*']), ('psrqpy', ['presto', 'atnf']), ('astropy', ['presto']),
+    for mod, need in (('numpy', ['*']), ('psrqpy', ['presto', 'atnf']), ('astropy', ['presto']), ('slack_sdk', []), ('sigpyproc', ['spandak']),
                       ('matplotlib', ['plots', 'transientx', 'bliss']), ('your', ['plots']), ('scienceplots', ['bliss'])):
         r = subprocess.run([py, '-c', f'import {mod}'], capture_output=True)
         check(f'python module {mod}', r.returncode == 0, need)
@@ -54,11 +54,23 @@ check(f'transientx_container {tc}', os.path.isfile(tc), ['transientx'])
 check(f"bliss_container {c.get('bliss_container')}", os.path.isfile(c.get('bliss_container') or ''), ['bliss'])
 check(f"barycentre_exe {c.get('barycentre_exe')}", os.access(c.get('barycentre_exe') or '', os.X_OK), ['bliss'])
 check('convert (ImageMagick)', bool(shutil.which('convert')), ['presto'])
+check(f'presto_container {pc} (heimdall, coincidencer, digifil for SPANDAK)', os.path.isfile(pc), ['spandak'])
+sp = c.get('spandak_script') or f'{root}/software/repos/SPANDAK_LOFTS/FRBsearching/SP_search_BL.py'
+check(f'spandak_script {sp} (patched SPANDAK checkout, branch lofts-explorer)', os.path.isfile(sp), ['spandak'])
+ppy = c.get('presto_python_container') or f'{root}/software/presto.sif'
+check(f'presto_python_container {ppy} (python3 + PRESTO package for waterfaller_vg.py)', os.path.isfile(ppy), ['spandak'])
 check(f'partial-lanes script {root}/partial-lanes/filterbank-gen-partial.sh', os.path.isfile(f'{root}/partial-lanes/filterbank-gen-partial.sh'), [], '(needed only for <4-lane scans)')
 check(f"staging dir {c.get('staging')}", os.path.isdir(os.path.dirname((c.get('staging') or '/').rstrip('/'))), ['voltage'])
+# filterbank-gen-lofts.sh hard-codes these (lines 82, 214, 233, 248-251 of the pipeline script)
+check('lofar_udp_extractor container /datax2/obs/singularity/lofar-upm_latest.simg',
+      os.path.isfile('/datax2/obs/singularity/lofar-upm_latest.simg'), ['voltage'])
+check('rawspec on PATH', bool(shutil.which('rawspec')), ['voltage'], shutil.which('rawspec') or '')
+check('log dir /datax2/projects/LOFTS/logs/filgen writable', os.access('/datax2/projects/LOFTS/logs/filgen', os.W_OK), ['voltage'])
+check(f'plot-bandpass.py {root}/LOFTS-Scripts/pipeline', os.path.isfile(f'{root}/LOFTS-Scripts/pipeline/plot-bandpass.py'), ['voltage'])
+check('SLACK_API_TOKEN in environment', bool(os.environ.get('SLACK_API_TOKEN')), [], '(bandpass plots are not posted to Slack without it)')
 
 print('job kinds')
-for kind, key in (('presto', 'presto_enabled'), ('voltage', 'voltage_enabled'), ('bliss', 'bliss_enabled'), ('transientx', 'transientx_enabled')):
+for kind, key in (('presto', 'presto_enabled'), ('voltage', 'voltage_enabled'), ('bliss', 'bliss_enabled'), ('transientx', 'transientx_enabled'), ('spandak', 'spandak_enabled')):
     miss = bad.get(kind, []) + bad.get('*', [])
     state = 'enabled' if c.get(key) else 'disabled'
     verdict = 'ready' if not miss else 'NOT ready: ' + '; '.join(miss)
@@ -66,4 +78,4 @@ for kind, key in (('presto', 'presto_enabled'), ('voltage', 'voltage_enabled'), 
 for kind in ('atnf', 'plots'):
     miss = bad.get(kind, []) + bad.get('*', [])
     print(f"  {kind:<10} {'':<8} {'ready' if not miss else 'NOT ready: ' + '; '.join(miss)}")
-sys.exit(1 if bad.get('*') or any(bad.get(k) and c.get(f'{k}_enabled') for k in ('presto', 'voltage', 'bliss', 'transientx')) else 0)
+sys.exit(1 if bad.get('*') or any(bad.get(k) and c.get(f'{k}_enabled') for k in ('presto', 'voltage', 'bliss', 'transientx', 'spandak')) else 0)

@@ -130,6 +130,13 @@ pre.prestolog { font-size: 11px; max-height: 180px; overflow: auto; background: 
 .pie i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
 .skybox { position: relative; width: 100%; aspect-ratio: 1 / 1; background: #000; border-radius: 6px; overflow: hidden; }
 .skybox img, .skybox svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.hrbox { position: relative; width: 100%; }
+.hrbox svg { display: block; width: 100%; height: auto; }
+.hrbox .ax { stroke: var(--grid); stroke-width: 1; }
+.hrbox .axl { fill: var(--muted); font-size: 11px; }
+.hrbox .gs { fill: var(--s1); fill-opacity: .55; }
+.hrbox .ctr { fill: var(--s2); stroke: var(--panel); stroke-width: 2; }
+.hrbox .hov { fill: none; stroke: var(--text); stroke-width: 2; }
 .skymsg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #ccc; font-size: 12px; padding: 20px; text-align: center; }
 .row-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
 .objlist { max-height: 520px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
@@ -220,7 +227,7 @@ a { color: var(--accent); }
 const PIPES = [['bliss', 'BLISS'], ['spandak', 'SPANDAK'], ['blipss', 'BLIPSS'], ['transientx', 'transientX'], ['presto', 'PRESTO'], ['turboseti', 'turboSETI']];
 const PIPE_SRC = {
   bliss: 'files named *bliss* or *.hits in the scan folder',
-  spandak: 'files named *spandak* in the scan folder',
+  spandak: 'files named *spandak* in the scan folder, or FRBcand from an explorer SPANDAK run (spandak/run_*/)',
   blipss: 'BLIPSS candidate CSV <ID>.rawspec.0002_cands.csv (IE: /datax2/oto/blipss_output/CSV_IRL), matched by ID',
   transientx: '*.cands in the scan folder or a subfolder',
   presto: '*rfifind.mask, *.pfd, *_ACCEL_*, *.singlepulse in the scan folder or a subfolder',
@@ -243,6 +250,7 @@ const STATUS = [
 ];
 const GROUP_COLORS = { pulsar: '#ff4fd8', radio: '#33e0ff', planet: '#ffa630', galaxy: '#fff06a', other: '#d9d9d9' };
 const SEARCH_R = 3.0, FOV = 6.6, IMG = 800, POLL_MS = 60000;
+const HR_W = 520, HR_H = 440, HR_CTR = 1 / 60;   // HR diagram size (viewBox) and 'pointing centre' radius in degrees
 // station name -> {base, mode: live|cached|offline, asof, rows, jobs, error}
 const stations = {};
 let selfStation = '', peerUrls = [], rows = [], sortKey = 'night_date', sortDir = 1;
@@ -789,6 +797,13 @@ function fillDetail(td, r) {
           ${Object.entries(GROUP_COLORS).map(([g, c]) => `<span><i style="background:${c}"></i>${g}</span>`).join('')}
         </div>
         <div class="note">RA ${ra.toFixed(4)}°, Dec ${dec.toFixed(4)}° (l ${r.l_deg}°, b ${r.b_deg}°). North up, east left; ${FOV}° wide, CDS hips2fits. Use DSS2 where SDSS has no coverage.</div>
+      </div>
+      <div class="card gaiacard" style="margin-top:12px">
+        <h3 style="margin:0 0 6px">Gaia DR3 HR diagram: stars in the beam</h3>
+        <div class="row-controls"><label><input type="checkbox" class="gaiaruwe" checked> RUWE &lt; 1.4 only</label></div>
+        <div class="hrbox"><svg class="hr" viewBox="0 0 ${HR_W} ${HR_H}" role="img" aria-label="Hertzsprung-Russell diagram of Gaia DR3 stars inside the beam"></svg></div>
+        <div class="legend"><span><i style="background:var(--s1)"></i>Gaia DR3 star, parallax &gt; 10σ</span><span><i style="background:var(--s2)"></i>within ${HR_CTR * 60}′ of the pointing centre</span></div>
+        <div class="gaiastat note"></div>
       </div>` : '<div class="card note">No coordinates for this scan.</div>';
   td.innerHTML = `
     ${r._mode === 'cached' ? `<div class="note" style="margin-bottom:8px">${esc(r.station)} is not connected: this is its last cached copy.</div>` : ''}
@@ -799,6 +814,7 @@ function fillDetail(td, r) {
         <div class="section"><h3>2 · Pipeline outputs</h3>
           <table class="evid">${evid}</table>
           <div class="row-controls" style="margin-top:8px"><button class="runpresto txopen">Open TransientX window…</button><span class="note txnote"></span></div>
+          <div class="row-controls" style="margin-top:8px"><button class="runpresto spkopen">Open SPANDAK window…</button><span class="note spknote"></span></div>
           <div class="row-controls" style="margin-top:8px"><button class="runpresto runbtn" data-kind="bliss">Run BLISS (turboSETI-study parameters)</button><span class="runstat" data-kind="bliss"></span></div>
           <div class="note">barycentre_seti -site n → fil2h5 → bliss_find_hits -s 10 -md -4 -MD 4 --nofilter-zero-drift over all coarse channels of the .0000 (lane-0 _diced file for bandpass-bug scans); same thresholds as the earlier turboSETI run (max_drift 4 Hz/s, min_drift 0, SNR 10, 412 coarse channels). Output: hits plot, frequency [MHz] vs drift rate [Hz/s], marker size = SNR.</div>
           <pre class="prestolog runlog" data-kind="bliss" hidden></pre>
@@ -922,6 +938,66 @@ function fillDetail(td, r) {
       await pollPresto();
     } catch (e) { pstat.innerHTML = ` <span class="err">${esc(e.message)}</span>`; btn.disabled = false; }
   };
+  // ---- Gaia DR3 HR diagram of the stars inside the beam circle ----
+  const gst = { j: null, pts: [], r: null };
+  const gsvg = td.querySelector('.hr'), gstat = td.querySelector('.gaiastat');
+  const drawHR = () => {
+    const j = gst.j; if (!j) return;
+    const ruwe = td.querySelector('.gaiaruwe').checked;
+    const stars = j.stars.filter(s => s[2] != null && s[1] != null && s[3] > 0 && (!ruwe || (s[5] != null && s[5] < 1.4)))
+      .map(s => ({ id: s[0], g: s[1], c: s[2], plx: s[3], e: s[4], ruwe: s[5], sep: s[6], M: s[1] + 5 * Math.log10(s[3]) - 10 }));
+    const L = 46, R = 12, T = 10, B = 40, W = HR_W - L - R, H = HR_H - T - B;
+    const q = (a, p) => a[Math.min(a.length - 1, Math.max(0, Math.round(p * (a.length - 1))))];
+    const cs = stars.map(s => s.c).sort((a, b) => a - b), ms = stars.map(s => s.M).sort((a, b) => a - b);
+    const x0 = stars.length ? Math.max(-0.8, Math.floor(q(cs, 0.002) * 2) / 2) : -0.5, x1 = stars.length ? Math.min(6, Math.ceil(q(cs, 0.998) * 2) / 2) : 4;
+    const y0 = stars.length ? Math.max(-6, Math.floor(q(ms, 0) / 2) * 2) : -2, y1 = stars.length ? Math.min(20, Math.ceil(q(ms, 1) / 2) * 2) : 16;
+    const X = c => L + (Math.min(x1, Math.max(x0, c)) - x0) / (x1 - x0 || 1) * W, Y = m => T + (Math.min(y1, Math.max(y0, m)) - y0) / (y1 - y0 || 1) * H;
+    let g = '';
+    for (let v = Math.ceil(x0 * 2) / 2; v <= x1 + 1e-9; v += 0.5) g += `<line class="ax" x1="${X(v)}" x2="${X(v)}" y1="${T}" y2="${T + H}"/>` + (Math.abs(v % 1) < 1e-9 ? `<text class="axl" x="${X(v)}" y="${T + H + 15}" text-anchor="middle">${v}</text>` : '');
+    for (let v = y0; v <= y1 + 1e-9; v += 2) g += `<line class="ax" x1="${L}" x2="${L + W}" y1="${Y(v)}" y2="${Y(v)}"/><text class="axl" x="${L - 6}" y="${Y(v) + 4}" text-anchor="end">${v}</text>`;
+    g += `<text class="axl" x="${L + W / 2}" y="${HR_H - 6}" text-anchor="middle">BP − RP (mag)</text>` +
+         `<text class="axl" transform="translate(12 ${T + H / 2}) rotate(-90)" text-anchor="middle">M_G (mag)</text>`;
+    gst.pts = stars.map(s => Object.assign(s, { x: X(s.c), y: Y(s.M), ctr: s.sep <= HR_CTR }));
+    const dots = gst.pts.filter(p => !p.ctr).map(p => `<circle class="gs" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="1.8"/>`).join('');
+    const ctr = gst.pts.filter(p => p.ctr).map(p => `<circle class="ctr" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="5"/>`).join('');
+    gsvg.innerHTML = g + dots + ctr + '<circle class="hov" r="6" visibility="hidden"/>';
+    const nC = gst.pts.filter(p => p.ctr).length;
+    gstat.innerHTML = `${stars.length} star(s) plotted of ${j.n} with parallax &gt; 10σ within ${j.radius}° (beam radius)` +
+      (j.truncated ? ` · <b>limit reached</b>: the ${j.n} nearest are shown` : '') + (ruwe ? ` · ${j.n - stars.length} removed by RUWE ≥ 1.4` : '') +
+      ` · ${nC} within ${HR_CTR * 60}′ of the pointing centre · M_G = G + 5 log₁₀(ϖ / 100 mas), no extinction correction · ${esc(j.table)} via ${esc(new URL(j.source).host)} · click a star to open it in SIMBAD`;
+  };
+  const nearestStar = e => {
+    const pt = gsvg.createSVGPoint(); pt.x = e.clientX; pt.y = e.clientY;
+    const p = pt.matrixTransform(gsvg.getScreenCTM().inverse());
+    let best = null, bd = 100;   // within 10 viewBox units
+    for (const s of gst.pts) { const d = (s.x - p.x) ** 2 + (s.y - p.y) ** 2; if (d < bd) { bd = d; best = s; } }
+    return best;
+  };
+  gsvg.onmousemove = e => {
+    const s = nearestStar(e), h = gsvg.querySelector('.hov'); if (!h) return;
+    if (!s) { h.setAttribute('visibility', 'hidden'); gsvg.style.cursor = ''; return hideTip(); }
+    h.setAttribute('cx', s.x); h.setAttribute('cy', s.y); h.setAttribute('visibility', 'visible'); gsvg.style.cursor = 'pointer';
+    showTip(e, `<b>Gaia DR3 ${esc(s.id)}</b><br>G ${s.g.toFixed(2)} · BP−RP ${s.c.toFixed(2)} · M_G ${s.M.toFixed(2)}<br>` +
+      `parallax ${s.plx.toFixed(2)} ± ${(s.e || 0).toFixed(2)} mas (${(1000 / s.plx).toFixed(1)} pc)<br>RUWE ${s.ruwe == null ? '–' : s.ruwe.toFixed(2)} · ${s.sep.toFixed(3)}° from the pointing centre`);
+  };
+  gsvg.onmouseleave = () => { const h = gsvg.querySelector('.hov'); if (h) h.setAttribute('visibility', 'hidden'); hideTip(); };
+  gsvg.onclick = e => { const s = nearestStar(e); if (s) window.open(`https://simbad.cds.unistra.fr/simbad/sim-id?Ident=${encodeURIComponent('Gaia DR3 ' + s.id)}`, '_blank', 'noopener'); };
+  td.querySelector('.gaiaruwe').onchange = drawHR;
+  const loadGaia = async () => {
+    const rad = +((parseFloat(td.querySelector('.beam').value) || 2.59) / 2).toFixed(4);
+    if (rad === gst.r) return; gst.r = rad;
+    gstat.textContent = `Querying Gaia DR3 within ${rad}°…`; gsvg.innerHTML = '';
+    try {
+      const j = await getJSON(`/api/gaia?ra=${ra}&dec=${dec}&r=${rad}`, 150000);
+      if (j.error) throw new Error(j.error);
+      if (rad !== gst.r) return;            // beam changed while this query ran
+      gst.j = j; drawHR();
+    } catch (e) { if (rad === gst.r) gstat.innerHTML = `<span class="err">Gaia query failed: ${esc(e.message)}</span>`; }
+  };
+  let gaiaT = null;
+  td.querySelector('.beam').addEventListener('input', () => { clearTimeout(gaiaT); gaiaT = setTimeout(loadGaia, 800); });
+  loadGaia();
+
   loadSky(); draw(); loadSim(); loadAtnf().then(pollPresto);
   { const b = td.querySelector('.txopen'), n = td.querySelector('.txnote');
     const has1 = (r.fil_files || []).some(f => f.product === '0001' && ['original', 'diced', 'partial'].includes(f.variant));
@@ -929,6 +1005,12 @@ function fillDetail(td, r) {
     const why = r._base === null ? `${r.station} is not connected` : (fl && !fl[0]) ? fl[1] : !has1 ? 'no .0001 filterbank' : '';
     b.disabled = !!why; n.textContent = why ? ' ' + why : ' set parameters, see the DM plan, launch and view results in a new window';
     b.onclick = () => window.open(`${r._base}/transientx?night_date=${encodeURIComponent(r.night_date)}&dir=${encodeURIComponent(r.dir)}`, '_blank', 'noopener'); }
+  { const b = td.querySelector('.spkopen'), n = td.querySelector('.spknote');
+    const has1 = (r.fil_files || []).some(f => f.product === '0001' && ['original', 'diced', 'partial'].includes(f.variant));
+    const fl = (r._flags || {}).spandak;
+    const why = r._base === null ? `${r.station} is not connected` : (fl && !fl[0]) ? fl[1] : !has1 ? 'no .0001 filterbank' : '';
+    b.disabled = !!why; n.textContent = why ? ' ' + why : ' Heimdall + SPANDAK candidate sifting on the .0001: set parameters, launch and view candidates in a new window';
+    b.onclick = () => window.open(`${r._base}/spandak?night_date=${encodeURIComponent(r.night_date)}&dir=${encodeURIComponent(r.dir)}`, '_blank', 'noopener'); }
   setupRunner(td, r, 'voltage', () => r.status !== 'unprocessed_real_voltages' ? 'no unprocessed voltages for this scan' :
     /in_progress/.test(r.flags) ? 'this scan is being processed now' : '');
   setupRunner(td, r, 'bliss', () => (r.fil_files || []).some(f => f.product === '0000' && ['original', 'diced'].includes(f.variant)) ? '' : 'no usable .0000 filterbank');

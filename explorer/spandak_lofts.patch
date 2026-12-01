@@ -1,0 +1,100 @@
+diff --git a/FRBsearching/PlotCand.py b/FRBsearching/PlotCand.py
+index f47f3b2..99c3ca1 100644
+--- a/FRBsearching/PlotCand.py
++++ b/FRBsearching/PlotCand.py
+@@ -15,7 +15,10 @@ from itertools import tee
+ #matplotlib.use('pdf')
+ import matplotlib.pyplot as plt
+ #plt.ioff()
+-import psrchive as psr
++try:
++    import psrchive as psr
++except ImportError:   # LOFTS-explorer patch: no Python-3 psrchive on IE613/SE607; only the unused
++    psr = None          # dedispblock/negDMplot/extractPlotCand_old need it
+ from itertools import zip_longest
+ # Added by WF
+ try:
+@@ -226,13 +229,15 @@ def extractPlotCand(fil_file,frb_cands,noplot,fl,fh,tint,Ttot,kill_time_range,ki
+                                 frb_cands = np.sort(frb_cands)
+                                 frb_cands[:] = frb_cands[::-1]
+ 			if(frb_cands.size==1): frb_cands = [frb_cands]
++			# LOFTS-explorer patch: optional cap on the number of plots (brightest first, the order above); unset = all
++			if os.environ.get('SPANDAK_MAXPLOT'): frb_cands = frb_cands[:int(os.environ['SPANDAK_MAXPLOT'])]
+ 			cmd = "rm *.png *.ps *.pdf"
+ 			print(cmd)
+ 			os.system(cmd)
+ 			cmd_array=[]
+ 			for indx,frb in enumerate(frb_cands):
+                                 #time = frb['time'] #This time is rounded so not using it.
+-                                time = float(frb['samp_idx'])*(1.0/tint) #Getting arrival time from the sample number
++                                time = float(frb['samp_idx'])*tint # LOFTS-explorer patch: was samp_idx*(1.0/tint), i.e. sample/tsamp, which is far past the end of the file
+                                 dm = frb['dm']
+                                 filter = frb['filter']
+                                 width = tint * (2 ** filter)*(10**3) # Width in msec
+@@ -274,8 +279,9 @@ def extractPlotCand(fil_file,frb_cands,noplot,fl,fh,tint,Ttot,kill_time_range,ki
+                                         candname = '%04d' % (indx) + "_" + '%.3f' % (time) + "sec_DM" + '%.2f.png' % (dm)
+                                         #SOF EDIT
+                                         #spandak_path = '/home/ssheikh/FRB/STARTING_OVER/PulsarSearch/'
+-                                        spandak_path = '/home/vishalg/SPANDAK_ATA/FRBsearching/'
+-                                        cmd = spandak_path + "waterfaller_vg.py --show-ts " + \
++                                        spandak_path = os.path.dirname(os.path.abspath(__file__)) + '/'   # LOFTS-explorer patch: was /home/vishalg/SPANDAK_ATA/FRBsearching/
++                                        # LOFTS-explorer patch: interpreter from SPANDAK_PYPRESTO (python3 with PRESTO's python package)
++                                        cmd = os.environ.get('SPANDAK_PYPRESTO', 'python') + ' ' + spandak_path + "waterfaller_vg.py --show-ts " + \
+ 					       " -t " + str(TotDisplay) + \
+ 				 	       " --colour-map=hot " + \
+ 					       " -T "  + str(stime) +  \
+diff --git a/FRBsearching/SP_search_BL.py b/FRBsearching/SP_search_BL.py
+index 735a649..9ca2cc6 100755
+--- a/FRBsearching/SP_search_BL.py
++++ b/FRBsearching/SP_search_BL.py
+@@ -106,7 +106,7 @@ def candplots(
+ 
+         # SOF EDIT
+         #spandak_dir = "/home/ssheikh/FRB/STARTING_OVER/PulsarSearch/"
+-        spandak_dir = "/home/vishalg/SPANDAK_ATA/FRBsearching/"
++        spandak_dir = sys.executable + " " + os.path.dirname(os.path.abspath(__file__)) + "/"   # LOFTS-explorer patch: was /home/vishalg/SPANDAK_ATA/FRBsearching/ (run with this python)
+         print("Inside : %s" % (basedir))
+         os.system("rm *_all.cand")
+         os.system("rm *.ar *.norm")
+@@ -753,7 +753,7 @@ if __name__ == "__main__":
+     # print fname,hdr_file_name
+ # os.system("header {0} -source_name -tstart -tsamp -nchans > {1}.hdr".format(fil_file, fname))
+     os.system(
+-        "/home/sonata/src/bl_sigproc/src/header {0} -source_name -tstart -tsamp -nchans > {1}.hdr".format(
++        "header {0} -source_name -tstart -tsamp -nchans > {1}.hdr".format(
+             fil_file,
+             fname))
+     hdr_file = open(hdr_file_name, "r")
+diff --git a/FRBsearching/rfi_filter_vg.py b/FRBsearching/rfi_filter_vg.py
+index 5975c65..a0d4057 100755
+--- a/FRBsearching/rfi_filter_vg.py
++++ b/FRBsearching/rfi_filter_vg.py
+@@ -25,7 +25,7 @@ def rfi_filter(fil_file, time, timesig, freqsig, chanfrac, intfrac, max_percent,
+ 	file_name = fil_file[:-4] #file_name is filterbank file without .fil extension
+ 	hdrbase = file_name #file_name.split("/")[-1]
+ 	hdr_file_name = hdrbase+".hdr" #create name for .hdr file
+-	os.system("/home/sonata/src/bl_sigproc/src/header {0} -source_name -tstart -tsamp -nchans > {1}".format(fil_file, hdr_file_name)) #create .hdr file with header information from .fil file
++	os.system("header {0} -source_name -tstart -tsamp -nchans > {1}".format(fil_file, hdr_file_name)) #create .hdr file with header information from .fil file
+ 	hdr_file = open(hdr_file_name, "r")
+ 	hdr_data = hdr_file.readlines()
+ 	source_name = hdr_data[0].strip("\n")
+diff --git a/FRBsearching/waterfaller_vg.py b/FRBsearching/waterfaller_vg.py
+index 16513c4..6cca83b 100755
+--- a/FRBsearching/waterfaller_vg.py
++++ b/FRBsearching/waterfaller_vg.py
+@@ -29,7 +29,6 @@ from presto import psrfits
+ from presto import filterbank
+ #import spectra
+ from scipy import stats
+-import pandas as pd
+ import os
+ import re
+ 
+@@ -694,6 +693,7 @@ def main():
+         dm=options.dm
+         if options.prob: prob=options.prob
+         else:	prob="*"	
++        import pandas as pd   # LOFTS-explorer patch: imported here: only --logs needs pandas (not in presto.sif)
+         df = pd.DataFrame({'PNGFILE':[ofile],'Category':[cat],'Prob':[prob],'T-test':[ttest],'T-test_prob':[ttestprob],'SNR':[snr],'WIDTH':[width],'DM':[dm],'SourceName':[sourcename],'RA':[src_ra],'DEC':[src_dec],'MJD':[tstart],'Hfreq':[fch1],'NCHANS':[nchans],'BANDWIDTH':[bw],'filename':[fn]})	
+ 
+ 	#Column order coming out irregular, so fixing it here

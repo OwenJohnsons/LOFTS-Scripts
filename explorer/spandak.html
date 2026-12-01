@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SPANDAK Search</title>
+<style>
+/* dark theme always, same tokens as transientx.html */
+:root { color-scheme: dark; --bg: #121212; --panel: #191919; --text: #efefef; --muted: #9c9c9c; --line: #2e2e2e;
+          --accent: #338ced; --ok: #4cc26b; --warn: #f0a14a; --bad: #ff6b6b; --chip: #262626; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+header { padding: 14px 18px; background: var(--panel); border-bottom: 1px solid var(--line); }
+h1 { font-size: 17px; margin: 0 0 2px; } h2 { font-size: 14px; margin: 0 0 8px; } h3 { font-size: 13px; margin: 10px 0 6px; }
+.note { color: var(--muted); font-size: 12px; }
+main { padding: 14px 18px 40px; display: grid; grid-template-columns: minmax(320px, 480px) minmax(0, 1fr); gap: 14px; align-items: start; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+.leftcol { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-width: 0; }
+.field { display: grid; grid-template-columns: 160px 1fr; gap: 8px; align-items: center; margin: 6px 0; }
+.field label { color: var(--muted); }
+.field code { font-size: 11px; color: var(--muted); }
+input, button, select { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+input[type=number] { width: 110px; }
+input[type=text] { width: 160px; }
+input[type=range] { width: 100%; accent-color: var(--accent); padding: 0; border: 0; }
+.range { display: grid; grid-template-columns: 1fr 110px; gap: 8px; align-items: center; }
+.rangebox { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 10px 0; }
+.rangebox .lab { font-weight: 600; margin-bottom: 4px; }
+button.go { font-weight: 650; padding: 6px 14px; border-color: var(--accent); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+pre { font-size: 11px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; overflow: auto; white-space: pre-wrap; word-break: break-all; margin: 6px 0; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; }
+th, td { text-align: left; padding: 3px 8px 3px 0; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 600; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.run { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-bottom: 12px; }
+.state-done { color: var(--ok); font-weight: 650; } .state-failed { color: var(--bad); font-weight: 650; }
+.state-running, .state-queued { color: var(--accent); font-weight: 650; }
+.figs { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; }
+figure { margin: 0; border: 1px solid var(--line); border-radius: 6px; padding: 4px; background: var(--panel); }
+figure img { width: 100%; display: block; background: #fff; border-radius: 4px; }
+figcaption { font-size: 11px; color: var(--muted); margin-top: 3px; }
+.summary img { width: 100%; background: #fff; border-radius: 6px; border: 1px solid var(--line); }
+.err { color: var(--bad); } .warn { color: var(--warn); }
+details summary { cursor: pointer; color: var(--muted); }
+.candtab { max-height: 260px; overflow: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SPANDAK single-pulse search</h1>
+  <div id="scan" class="note">Loading…</div>
+</header>
+<main>
+  <div class="leftcol">
+  <section class="card" aria-label="Settings">
+    <h2>Settings</h2>
+    <div class="note" id="src"></div>
+    <div class="field"><label for="ffactor">Channel averaging</label><span><select id="ffactor" aria-label="Channels averaged together"></select> <span class="note" id="chinfo"></span></span></div>
+    <div class="rangebox">
+      <div class="lab">DM range [pc cm⁻³] <span class="note">(Heimdall <code>-dm</code>)</span></div>
+      <div class="range"><input type="range" id="lodmR" min="0" max="2000" step="1" aria-label="Minimum DM slider"><input type="number" id="lodm" step="0.1" aria-label="Minimum DM"></div>
+      <div class="range"><input type="range" id="hidmR" min="1" max="2000" step="1" aria-label="Maximum DM slider"><input type="number" id="hidm" step="0.1" aria-label="Maximum DM"></div>
+      <div class="note" id="dminfo"></div>
+    </div>
+    <div class="field"><label for="boxcar_max">Max boxcar [samples]</label><span><input type="number" id="boxcar_max" step="1"> <code>--boxcar_max</code> <span class="note" id="boxinfo"></span></span></div>
+    <h3>Candidate sifting <span class="note">(frb_detector_bl.py)</span></h3>
+    <div class="field"><label for="snr_cut">S/N cut</label><span><input type="number" id="snr_cut" step="0.1"> <code>--snr_cut</code></span></div>
+    <div class="field"><label for="filter_cut">Max filter index</label><span><input type="number" id="filter_cut" step="1"> <code>--filter_cut</code> <span class="note" id="filtinfo"></span></span></div>
+    <div class="field"><label for="maxCsec">Max cands per second</label><span><input type="number" id="maxCsec" step="0.5"> <code>--maxCsec</code></span></div>
+    <div class="note" style="margin:-2px 0 6px 168px">Candidates in seconds with more than this many are dropped as "RFI storm". Test on B1508+55 (12 min, DM 19.6), 8× averaging: at DM 0–100 SPANDAK's own default 2 kept 71 candidates (all bright ones the pulsar); at DM 0–600 2 kept none, 5 (this window's default) kept 68 (10 from the pulsar), 10 kept 1278. With rfifind on (DM 0–100) 262 of 309 kept were the pulsar.</div>
+    <div class="field"><label for="min_members_cut">Min cluster members</label><span><input type="number" id="min_members_cut" step="1"> <code>--min_members_cut</code></span></div>
+    <div class="field"><label for="zap">Zap channels</label><span><input type="text" id="zap" placeholder="e.g. 2,5,7:9"> <code>-Z</code> <span class="note">after averaging</span></span></div>
+    <div class="field"><label for="maxplot">Candidates to plot</label><span><input type="number" id="maxplot" step="1"> <span class="note">brightest first (waterfaller_vg.py)</span></span></div>
+    <details id="rfibox"><summary>RFI: rfifind mask (<code>--dorfi</code>)</summary>
+      <div class="field"><label>Run rfifind</label><span><label><input type="checkbox" id="dorfi"> <code>--dorfi</code></label></span></div>
+      <div class="field"><label for="time">Interval [s]</label><span><input type="number" id="time" step="0.5"> <code>--time</code></span></div>
+      <div class="field"><label for="timesig">Time sigma</label><span><input type="number" id="timesig" step="0.5"> <code>--timesig</code></span></div>
+      <div class="field"><label for="freqsig">Freq sigma</label><span><input type="number" id="freqsig" step="0.5"> <code>--freqsig</code></span></div>
+      <div class="field"><label for="chanfrac">Chan fraction</label><span><input type="number" id="chanfrac" step="0.05"> <code>--chanfrac</code></span></div>
+      <div class="field"><label for="intfrac">Int fraction</label><span><input type="number" id="intfrac" step="0.05"> <code>--intfrac</code></span></div>
+      <div class="field"><label for="max_percent">Max % flagged</label><span><input type="number" id="max_percent" step="1"> <code>--max_percent</code></span></div>
+    </details>
+    <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
+      <button class="go" id="go">Launch SPANDAK</button><button id="reset">Reset to defaults</button>
+    </div>
+    <div id="gostat" class="note" style="margin-top:6px"></div>
+    <h3>Command</h3>
+    <pre id="cmd"></pre>
+    <div class="note">Defaults are SP_search_BL.py's own, except maximum DM 600 (its 1000 sweeps longer than one Heimdall block in this band). Runs a patched copy of SPANDAK (<code>software/repos/SPANDAK_LOFTS</code>, branch <code>lofts-explorer</code> of gajjarv/SPANDAK_ATA at 3dc99bf). Differences from upstream: psrchive is imported lazily, the candidate arrival time used for plotting is fixed (upstream used sample ÷ tsamp and skipped every plot), paths point at this checkout and the container tools, and the number of plots can be capped. The input is first channel-averaged (sigpyproc, fch1 corrected) and converted to 8 bits with digifil, in place of the fork's sum_fil, which is not installed here. Runs are queued one at a time; launching the same settings again returns the existing run.</div>
+  </section>
+  <section class="card" aria-label="Nearby pulsars">
+    <h2>Nearby ATNF pulsars <span class="note" id="psrver"></span></h2>
+    <div class="range" style="max-width:520px"><input type="range" id="psrR" min="0.1" max="10" step="0.1" aria-label="Search radius slider"><span><input type="number" id="psrr" step="0.1" min="0.1" max="10" aria-label="Search radius in degrees" style="width:80px"> [deg]</span></div>
+    <div class="note" id="psrnote"></div>
+    <div style="overflow:auto;max-height:320px;margin-top:6px"><table><thead><tr><th>PSR J</th><th>PSR B</th><th>Sep [deg]</th><th>In beam</th><th>DM [pc cm⁻³]</th><th>In DM range</th><th>P [s]</th><th>W50 [ms]</th></tr></thead><tbody id="psrs"></tbody></table></div>
+  </section>
+  </div>
+  <section class="card" aria-label="Runs">
+    <h2>Runs for this scan</h2>
+    <div class="note">Summary plot (arrival time and S/N against DM of every clustered Heimdall candidate, SPANDAK's kept candidates ringed), the kept candidates, and SPANDAK's own waterfaller_vg.py plots of the brightest. Refreshes every 15 s while a run is queued or running.</div>
+    <div id="runs" style="margin-top:10px"></div>
+  </section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const P = new URLSearchParams(location.search);
+const night = P.get('night_date'), dir = P.get('dir');
+let info = null, timer = null;
+const NUM = ['lodm', 'hidm', 'boxcar_max', 'snr_cut', 'filter_cut', 'maxCsec', 'min_members_cut', 'maxplot', 'time', 'timesig', 'freqsig', 'chanfrac', 'intfrac', 'max_percent'];
+const KDM = 4148.808;   // s MHz^2 / (pc cm^-3), as dm_delay() in SP_search_BL.py
+
+async function getJSON(u) { const r = await fetch(u); const j = await r.json(); if (!r.ok || j.error) throw new Error(j.error || r.status); return j; }
+
+function params() {
+  const p = {}; NUM.forEach(k => p[k] = parseFloat($('#' + k).value));
+  p.ffactor = parseInt($('#ffactor').value, 10); p.zap = $('#zap').value.replace(/\s/g, ''); p.dorfi = $('#dorfi').checked; return p;
+}
+function setDefaults() {
+  const d = info.defaults;
+  NUM.forEach(k => $('#' + k).value = d[k]);
+  $('#ffactor').value = d.ffactor; $('#zap').value = d.zap; $('#dorfi').checked = d.dorfi;
+  syncSliders(); update();
+}
+function syncSliders() { $('#lodmR').value = $('#lodm').value; $('#hidmR').value = $('#hidm').value; }
+function wireRange(rid, nid) {
+  $(rid).addEventListener('input', () => { $(nid).value = $(rid).value; update(); });
+  $(nid).addEventListener('input', () => { syncSliders(); update(); });
+}
+function command(p) {
+  let c = `SP_search_BL.py --fil input_f${p.ffactor}.fil --outdir <run dir> --nodsamp --lodm ${p.lodm} --hidm ${p.hidm} --boxcar_max ${p.boxcar_max} ` +
+          `--snr_cut ${p.snr_cut} --filter_cut ${p.filter_cut} --maxCsec ${p.maxCsec} --min_members_cut ${p.min_members_cut}`;
+  if (p.zap) c += ` -Z ${p.zap}`;
+  if (p.dorfi) c += ` --dorfi --time ${p.time} --timesig ${p.timesig} --freqsig ${p.freqsig} --chanfrac ${p.chanfrac} --intfrac ${p.intfrac} --max_percent ${p.max_percent}`;
+  return `# SPANDAK_MAXPLOT=${p.maxplot}\n` + c;
+}
+function validate(p) {
+  if (!(p.lodm < p.hidm)) return 'minimum DM must be below maximum DM';
+  for (const k of NUM) { const [lo, hi] = info.limits[k]; if (!(p[k] >= lo && p[k] <= hi)) return `${k} must be between ${lo} and ${hi}`; }
+  if (p.zap && !/^\d+(:\d+)?(,\d+(:\d+)?)*$/.test(p.zap)) return 'zap channels must look like 2,5,7:9';
+  if (info.dm_max && p.hidm > info.dm_max[p.ffactor]) return `maximum DM must be at most ${info.dm_max[p.ffactor]}: a longer sweep does not fit in one Heimdall block`;
+  return '';
+}
+function update() {
+  const p = params(), bad = validate(p);
+  $('#cmd').textContent = command(p);
+  if (info.nchans) {
+    const nc = info.nchans / p.ffactor, df = Math.abs(info.df) * p.ffactor;
+    $('#chinfo').textContent = `→ ${nc} channels of ${(df * 1e3).toFixed(1)} kHz, 8-bit`;
+    const [fl, fh] = info.band, dly = KDM * p.hidm * (1 / (fl * fl) - 1 / (fh * fh)), dmx = info.dm_max[p.ffactor];
+    const smear = 8.3e6 * df * p.hidm / Math.pow(fl, 3);   // ms: 8.3 us x DM x chan width [MHz] / f[GHz]^3, at the bottom of the band
+    $('#dminfo').innerHTML = `Sweep across ${fl.toFixed(1)}–${fh.toFixed(1)} MHz at DM ${p.hidm}: ${dly.toFixed(1)} s; ` +
+      `in-channel smearing at ${fl.toFixed(0)} MHz: ${smear.toFixed(1)} ms. Heimdall works in blocks of 262144 samples (${(262144 * info.dt_ms / 1e3).toFixed(0)} s) and refuses a sweep longer than one block, so the maximum DM here is ${dmx}.`;
+    $('#hidmR').max = dmx;
+    $('#boxinfo').textContent = `= ${(p.boxcar_max * info.dt_ms).toFixed(2)} ms`;
+    $('#filtinfo').textContent = `widths up to 2^${p.filter_cut} samples`;
+  }
+  $('#go').disabled = !!bad || !info.source || !info.enabled[0];
+  $('#gostat').innerHTML = bad ? `<span class="err">${esc(bad)}</span>` : (!info.enabled[0] ? esc(info.enabled[1]) : info.error ? `<span class="err">${esc(info.error)}</span>` : '');
+}
+async function launch() {
+  $('#go').disabled = true; $('#gostat').textContent = 'submitting…';
+  try {
+    const r = await fetch('/api/run', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'spandak', night_date: night, dir, params: params() }) });
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    $('#gostat').innerHTML = `${esc(j.state)}${j.note ? ' (' + esc(j.note) + ')' : ''}${j.position ? ' · position ' + j.position : ''}`;
+    loadRuns();
+  } catch (e) { $('#gostat').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  finally { update(); }
+}
+function fig(p, cap) {
+  const u = `/file?p=${encodeURIComponent(p)}`;
+  return `<figure><a href="${u}" target="_blank" rel="noopener"><img loading="lazy" src="${u}" alt="${esc(cap)}"></a><figcaption>${esc(cap)}</figcaption></figure>`;
+}
+async function loadRuns() {
+  clearTimeout(timer);
+  let runs = [];
+  try { runs = await getJSON(`/api/spk/runs?night_date=${encodeURIComponent(night)}&dir=${encodeURIComponent(dir)}`); }
+  catch (e) { $('#runs').innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  $('#runs').innerHTML = runs.map(j => {
+    const o = j.outputs, p = j.params;
+    const plots = o.plots.map(c => fig(c.path, `#${c.rank + 1}${c.snr != null ? ' · S/N ' + c.snr.toFixed(1) : ''} · ${c.time.toFixed(3)} s · DM ${c.dm.toFixed(2)} pc cm⁻³`)).join('');
+    return `<div class="run">
+      <div><span class="state-${esc(j.state)}">${esc(j.state)}</span>${j.position ? ` (position ${j.position})` : ''}${j.step ? ' · ' + esc(j.step) : ''}
+        <span class="note">· run ${esc(j.hash)} · submitted ${esc((j.created || '').replace('T', ' ').replace('Z', ' UTC'))}${j.finished ? ' · finished ' + esc(j.finished.replace('T', ' ').replace('Z', ' UTC')) : ''}</span></div>
+      <div class="note">${p.ffactor}× channel average · DM ${p.lodm}–${p.hidm} · boxcar ≤ ${p.boxcar_max} · S/N ≥ ${p.snr_cut} · filter ≤ ${p.filter_cut} · ≤ ${p.maxCsec} cands/s · members ≥ ${p.min_members_cut}${p.zap ? ' · -Z ' + esc(p.zap) : ''}${p.dorfi ? ' · rfifind' : ''} · ${o.n_heimdall} clustered Heimdall candidates, ${o.n_cands} kept by SPANDAK</div>
+      ${j.log_tail && j.state !== 'done' ? `<pre>${esc(j.log_tail)}</pre>` : ''}
+      ${o.summary.length ? `<h3>Summary</h3><div class="summary">${o.summary.map(s => `<a href="/file?p=${encodeURIComponent(s)}" target="_blank" rel="noopener"><img src="/file?p=${encodeURIComponent(s)}" alt="SPANDAK summary plot"></a>`).join('')}</div>` : ''}
+      ${o.n_cands ? `<details${o.n_cands <= 30 ? ' open' : ''}><summary>${o.n_cands} candidate(s) kept by SPANDAK (FRBcand)</summary><div class="candtab"><table><thead><tr><th>S/N</th><th>Time [s]</th><th>DM</th><th>Width [ms] <span class="note">2^filter × Δt</span></th></tr></thead><tbody>${
+        o.cands.map(c => `<tr><td class="num">${c.snr.toFixed(2)}</td><td class="num">${c.time.toFixed(3)}</td><td class="num">${c.dm.toFixed(2)}</td><td class="num">${(Math.pow(2, c.filter) * info.dt_ms).toFixed(2)}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
+      ${plots ? `<h3>Brightest candidates (SPANDAK waterfaller plots)</h3><div class="figs">${plots}</div>` : (j.state === 'done' ? '<div class="note">No candidate plots.</div>' : '')}
+    </div>`;
+  }).join('') || '<div class="note">No SPANDAK runs for this scan yet.</div>';
+  if (runs.some(j => j.state === 'queued' || j.state === 'running')) timer = setTimeout(loadRuns, 15000);
+}
+let psrList = [], psrTimer = null;
+const FIELD_R = 3.0, BEAM_R = 2.59 / 2;      // explorer defaults: 3 deg field (SIMBAD/ATNF search), 2.59 deg beam FWHM
+function renderPsrs() {
+  const p = params(), f = (v, d) => v == null ? '–' : (+v).toFixed(d);
+  $('#psrs').innerHTML = psrList.map(x => {
+    const inDM = x.dm != null && x.dm >= p.lodm && x.dm <= p.hidm;
+    return `<tr><td>${esc(x.psrj)}</td><td>${esc(x.psrb)}</td><td class="num">${x.sep.toFixed(3)}</td><td>${x.sep <= BEAM_R ? '✓' : ''}</td>
+      <td class="num">${f(x.dm, 2)}</td><td>${inDM ? '✓' : ''}</td><td class="num">${x.p0 == null ? '–' : x.p0.toFixed(x.p0 < 0.1 ? 6 : 4)}</td><td class="num">${f(x.w50_ms, 2)}</td></tr>`;
+  }).join('') || '<tr><td colspan="8" class="note">No ATNF pulsars within this radius.</td></tr>';
+  const n = psrList.filter(x => x.dm != null && x.dm >= p.lodm && x.dm <= p.hidm).length;
+  $('#psrnote').textContent = `${psrList.length} pulsar(s) within ${$('#psrr').value}° of the boresight · ${n} with DM inside the search range ${p.lodm}–${p.hidm} · "In beam" = within the ${2 * BEAM_R}° FWHM.`;
+}
+async function loadPsrs() {
+  if (info.ra_deg === '' || info.dec_deg === '') { $('#psrnote').textContent = 'No coordinates for this scan.'; return; }
+  const q = new URLSearchParams({ ra: info.ra_deg, dec: info.dec_deg, r: $('#psrr').value });
+  try { const j = await getJSON('/api/atnf?' + q); psrList = j.pulsars; $('#psrver').textContent = `(psrqpy, ATNF catalogue v${j.version})`; renderPsrs(); }
+  catch (e) { $('#psrnote').innerHTML = `<span class="err">ATNF query failed: ${esc(e.message)}</span>`; }
+}
+function psrRadius(v) { $('#psrr').value = v; $('#psrR').value = v; clearTimeout(psrTimer); psrTimer = setTimeout(loadPsrs, 250); }
+
+(async () => {
+  if (!night || !dir) { $('#scan').innerHTML = '<span class="err">Open this window from a scan in the explorer.</span>'; return; }
+  try { info = await getJSON(`/api/spk/info?night_date=${encodeURIComponent(night)}&dir=${encodeURIComponent(dir)}`); }
+  catch (e) { $('#scan').innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+  document.title = `SPANDAK · ${info.id}`;
+  $('#scan').textContent = `${info.station} · ${info.id} · night ${info.night_date} · start ${info.utc_start || '?'} UTC · ${info.fil_tobs_s ? (info.fil_tobs_s / 60).toFixed(1) + ' min' : ''} · status ${info.status}${info.bandpass_bug === 'BUGGED' ? ' · bandpass bug: lane-0 _diced file used' : ''}`;
+  $('#src').innerHTML = info.source ? `Input: <code>${esc(info.source)}</code> · ${info.nchans} channels × ${info.nbits} bit · Δt ${info.dt_ms.toFixed(4)} ms` : `<span class="err">${esc(info.error || 'no input file')}</span>`;
+  const opts = [1, 2, 4, 8, 16, 32, 64].filter(f => info.nchans && info.nchans % f === 0 && info.nchans / f <= 8192);
+  $('#ffactor').innerHTML = opts.map(f => `<option value="${f}">${f}×${f === 1 ? ' (none)' : ''}</option>`).join('');
+  setDefaults();
+  wireRange('#lodmR', '#lodm'); wireRange('#hidmR', '#hidm');
+  ['ffactor', 'boxcar_max', 'snr_cut', 'filter_cut', 'maxCsec', 'min_members_cut', 'zap', 'maxplot', 'dorfi', 'time', 'timesig', 'freqsig', 'chanfrac', 'intfrac', 'max_percent']
+    .forEach(k => $('#' + k).addEventListener('input', update));
+  $('#go').onclick = launch; $('#reset').onclick = () => { setDefaults(); psrRadius(FIELD_R); };
+  $('#psrR').addEventListener('input', () => psrRadius($('#psrR').value));
+  $('#psrr').addEventListener('input', () => psrRadius($('#psrr').value));
+  ['lodm', 'hidm', 'lodmR', 'hidmR'].forEach(k => $('#' + k).addEventListener('input', () => psrList.length && renderPsrs()));
+  psrRadius(FIELD_R);
+  loadRuns();
+})();
+</script>
+</body>
+</html>

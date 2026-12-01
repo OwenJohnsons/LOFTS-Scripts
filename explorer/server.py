@@ -7,6 +7,7 @@
 * /api/peer-cache  GET/POST: the browser stores the last copy of a peer station's rows here, so a viewer
                    connected to only one station still sees the other station's last-known state
 * /api/simbad, /api/sky  SIMBAD cone search and CDS hips2fits sky image (server-side, cached)
+* /api/gaia              Gaia DR3 stars (parallax > 10 sigma) in the beam, for the HR diagram (GAVO TAP, cached)
 * /file         PNG plots under the LOFTS date dirs, the repo RFI spectrum plots, or explorer/plots
 
 Only coordinates are sent to external services. Binds to 127.0.0.1 only; view it through an SSH tunnel.
@@ -110,6 +111,33 @@ def simbad(ra, dec, radius, cat, top):
         except Exception as e:
             errors.append(f'{base}: {type(e).__name__}: {e}')
     raise RuntimeError('all SIMBAD mirrors failed: ' + ' | '.join(errors))
+
+
+GAIA_TAP = CFG.get('gaia_tap', 'https://dc.zah.uni-heidelberg.de/tap/sync')   # GAVO; table gaia.dr3lite (Gaia DR3 subset)
+
+
+def gaia(ra, dec, radius, top):
+    """Gaia DR3 stars in a cone with parallax > 10 sigma and BP and RP photometry, nearest (largest parallax) first.
+    Returned compactly as rows [source_id, G, BP-RP, parallax mas, parallax_error mas, RUWE, separation deg]."""
+    q = (f"SELECT TOP {int(top)} source_id, ra, dec, phot_g_mean_mag, phot_bp_mean_mag - phot_rp_mean_mag AS bp_rp, "
+         f"parallax, parallax_error, ruwe FROM gaia.dr3lite "
+         f"WHERE 1=CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra:.6f},{dec:.6f},{radius:.4f})) "
+         f"AND parallax > 10*parallax_error AND phot_bp_mean_mag IS NOT NULL AND phot_rp_mean_mag IS NOT NULL "
+         f"ORDER BY parallax DESC")
+    params = urllib.parse.urlencode({'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': q})
+    body, ctype = fetch(f'{GAIA_TAP}?{params}', timeout=120)
+    if not body.startswith(b'source_id'):
+        raise RuntimeError(f'Gaia TAP returned no table ({ctype}): ' + body[:300].decode('utf-8', 'replace'))
+    c0, d0 = math.radians(ra), math.radians(dec)
+    out = []
+    for r in csv.DictReader(body.decode('utf-8', 'replace').splitlines()):
+        a, d = math.radians(float(r['ra'])), math.radians(float(r['dec']))
+        sep = math.degrees(2 * math.asin(math.sqrt(min(1.0, math.sin((d - d0) / 2) ** 2 + math.cos(d) * math.cos(d0) * math.sin((a - c0) / 2) ** 2))))
+        f = lambda k: round(float(r[k]), 5) if r.get(k) not in (None, '') else None
+        out.append([r['source_id'], f('phot_g_mean_mag'), f('bp_rp'), f('parallax'), f('parallax_error'), f('ruwe'), round(sep, 5)])
+    return json.dumps(dict(source=GAIA_TAP, table='gaia.dr3lite (Gaia DR3)', query=q, radius=radius, n=len(out),
+                           truncated=len(out) >= int(top), cols=['source_id', 'g', 'bp_rp', 'plx', 'plx_err', 'ruwe', 'sep'],
+                           stars=out)).encode()
 
 
 def sky(ra, dec, fov, survey, size):
@@ -296,6 +324,7 @@ def voltage_spec(r):
         spec.update(cmd=['bash', f'{PIPE}/filterbank-gen-lofts.sh', scan, code], cwd=PIPE,
                     detail=spec['detail'] + f' · filterbank-gen-lofts.sh on {scan}')
     else:
+        if not os.path.isfile(PARTIAL): raise ValueError(f'only lanes 0-{n - 1} present and {PARTIAL} is not on this machine')
         p0 = use[0]['path']; pre = CFG['port_prefix']
         pat = re.sub(rf'{pre}0(\.[^/]*$)', rf'{pre}[[port]]\1', p0)
         if pat == p0 or any(pat.replace('[[port]]', str(i)) != use[i]['path'] for i in range(n)):
@@ -442,11 +471,113 @@ def tx_outputs(outdir, n=5):
     return {'summary': summ, 'top': top, 'n_cands': len(cands)}
 
 
+# ---------------- SPANDAK (patched copy, see spandak_job.sh) ----------------
+SPK_SCRIPT = CFG.get('spandak_script', f'{ROOT}/software/repos/SPANDAK_LOFTS/FRBsearching/SP_search_BL.py')
+SPK_PRESTO_SIF = CFG.get('presto_python_container', f'{ROOT}/software/presto.sif')   # python3 + PRESTO package (waterfaller_vg.py)
+# defaults = SP_search_BL.py's own defaults, except hidm 600 (its default 1000 sweeps 350525 samples across the LOFTS band,
+# more than Heimdall's 262144-sample block: "No. samples < maximum delay"; SP_search_BL.py's --heimdall option, which
+# could pass -nsamps_gulp, is registered as "--heimdall " with a trailing space and cannot be given), plus the two
+# settings the explorer adds (channel averaging, plot cap)
+HEIMDALL_GULP = 262144
+SPK_DEFAULTS = dict(lodm=0.0, hidm=600.0, boxcar_max=16, snr_cut=6.0, filter_cut=16, maxCsec=5.0, min_members_cut=3.0,
+                    ffactor=8, maxplot=20, zap='', dorfi=False, time=2.0, timesig=10.0, freqsig=4.0, chanfrac=0.5,
+                    intfrac=0.3, max_percent=20.0)
+SPK_LIMITS = dict(lodm=(0, 5000), hidm=(0.1, 5000), boxcar_max=(1, 4096), snr_cut=(3, 100), filter_cut=(0, 16),
+                  maxCsec=(0.01, 1000), min_members_cut=(1, 10000), ffactor=(1, 64), maxplot=(1, 200), time=(0.1, 60),
+                  timesig=(1, 100), freqsig=(1, 100), chanfrac=(0.01, 1), intfrac=(0.01, 1), max_percent=(1, 100))
+SPK_INT = ('boxcar_max', 'filter_cut', 'ffactor', 'maxplot')
+
+
+def spk_dm_max(h, ff):
+    """Largest DM whose sweep across the averaged band fits in 98% of one Heimdall block (dm_delay as in SP_search_BL.py)."""
+    fch1 = h['fch1'] + (ff - 1) / 2 * h['foff']; foff = h['foff'] * ff; n = h['nchans'] // ff
+    f1, f2 = fch1, fch1 + foff * (n - 1)
+    per_dm = 4148.808 * abs(1 / min(f1, f2) ** 2 - 1 / max(f1, f2) ** 2) / h['tsamp']
+    return int(0.98 * HEIMDALL_GULP / per_dm)
+
+
+def spk_params(raw, hdr=None):
+    p = dict(SPK_DEFAULTS)
+    for k, (lo, hi) in SPK_LIMITS.items():
+        if k in raw and raw[k] not in ('', None):
+            v = float(raw[k])
+            if not lo <= v <= hi: raise ValueError(f'{k}={v} outside [{lo}, {hi}]')
+            p[k] = int(v) if k in SPK_INT else v
+    if 'dorfi' in raw: p['dorfi'] = bool(raw['dorfi'])
+    z = str(raw.get('zap', '') or '').replace(' ', '')
+    if z and not re.fullmatch(r'\d+(:\d+)?(,\d+(:\d+)?)*', z): raise ValueError('zap channels must look like 2,5,7:9')
+    p['zap'] = z
+    if p['lodm'] >= p['hidm']: raise ValueError('minimum DM must be below maximum DM')
+    if hdr is not None:
+        nchans = hdr['nchans']
+        if nchans % p['ffactor']: raise ValueError(f"{nchans} channels are not divisible by {p['ffactor']}")
+        if nchans // p['ffactor'] > 8192: raise ValueError(f"{nchans // p['ffactor']} channels after averaging: SPANDAK needs <= 8192")
+        dmx = spk_dm_max(hdr, p['ffactor'])
+        if p['hidm'] > dmx: raise ValueError(f"maximum DM {p['hidm']:g} sweeps longer than one Heimdall block here; at most {dmx}")
+    return p
+
+
+def spk_args(p):
+    a = ['--lodm', f"{p['lodm']:g}", '--hidm', f"{p['hidm']:g}", '--boxcar_max', str(p['boxcar_max']),
+         '--snr_cut', f"{p['snr_cut']:g}", '--filter_cut', str(p['filter_cut']), '--maxCsec', f"{p['maxCsec']:g}",
+         '--min_members_cut', f"{p['min_members_cut']:g}"]
+    if p['zap']: a += ['-Z', p['zap']]
+    if p['dorfi']:
+        a += ['--dorfi'] + [x for k in ('time', 'timesig', 'freqsig', 'chanfrac', 'intfrac', 'max_percent') for x in (f'--{k}', f'{p[k]:g}')]
+    return a
+
+
+def spk_spec(r, raw):
+    if not CFG.get('spandak_enabled'): raise ValueError(f"SPANDAK runs are disabled on {CFG['station']}")
+    src = tx_source(r)
+    p = spk_params(raw, inventory.read_header(src))
+    h = hashlib.sha1(json.dumps(p, sort_keys=True).encode()).hexdigest()[:8]
+    d = f"{ROOT}/{r['night_date']}/{r['dir']}"
+    work = d if os.access(d, os.W_OK) else os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'])
+    outdir = os.path.join(work, 'spandak', f'run_{h}')
+    os.makedirs(outdir, exist_ok=True)
+    json.dump(dict(p, source=src), open(os.path.join(outdir, 'params.json'), 'w'), indent=1)
+    args = spk_args(p)
+    return dict(kind='spandak', key=presto_queue.make_key('spandak', r['night_date'], r['dir']) + '#' + h, station=CFG['station'],
+                night_date=r['night_date'], dir=r['dir'], id=r['id'], workdir=outdir, src=src, params=p, hash=h,
+                cmd=[os.path.join(HERE, 'spandak_job.sh'), outdir, src, str(p['ffactor']), CFG.get('python', sys.executable),
+                     SPK_SCRIPT, SPK_PRESTO_SIF, str(p['maxplot']), '--'] + args,
+                detail=f"{os.path.basename(src)} · {p['ffactor']}x channel average · DM {p['lodm']:g}-{p['hidm']:g} · boxcar <= {p['boxcar_max']} · S/N >= {p['snr_cut']:g}")
+
+
+def spk_outputs(outdir):
+    """SPANDAK's candidates (FRBcand: snr time samp_idx dm filter beam), its waterfaller PNGs and the summary plot."""
+    subs = [d for d in glob.glob(os.path.join(outdir, '*')) if os.path.isdir(d)]
+    cands, pngs, nall = [], [], 0
+    for sd in subs:
+        fc = os.path.join(sd, 'FRBcand')
+        if os.path.exists(fc):
+            for line in open(fc, errors='replace'):
+                c = line.split()
+                if len(c) >= 5:
+                    try: cands.append(dict(snr=float(c[0]), time=float(c[1]), dm=float(c[3]), filter=int(float(c[4]))))
+                    except ValueError: pass
+        for ac in glob.glob(os.path.join(sd, '*_all.cand')):
+            nall += sum(1 for _ in open(ac, errors='replace'))
+        for png in sorted(glob.glob(os.path.join(sd, '*_*sec_DM*.png'))):     # waterfaller_vg.py adds a category prefix, e.g. B_0000_...
+            m = re.match(r'(?:[A-Za-z*]+_)?(\d{4})_([\d.]+)sec_DM([\d.]+)\.png$', os.path.basename(png))
+            if m: pngs.append(dict(path=png, rank=int(m.group(1)), time=float(m.group(2)), dm=float(m.group(3))))
+    pngs.sort(key=lambda x: x['rank'])
+    snr_of = {}
+    for c in cands: snr_of.setdefault((round(c['dm'], 2)), []).append(c)
+    for pg in pngs:          # S/N for the caption: the FRBcand row with this DM and (rounded) arrival time
+        for c in snr_of.get(round(pg['dm'], 2), []):
+            if abs(c['time'] - pg['time']) < 1: pg['snr'] = c['snr']; pg['filter'] = c['filter']; break
+    return {'summary': sorted(glob.glob(os.path.join(outdir, 'spandak_summary*.png'))), 'plots': pngs,
+            'n_cands': len(cands), 'n_heimdall': nall, 'cands': sorted(cands, key=lambda c: -c['snr'])[:500]}
+
+
 def run_flags():
     return {'presto': (bool(CFG.get('presto_enabled')), '' if CFG.get('presto_enabled') else f"PRESTO runs are disabled on {CFG['station']}"),
             'voltage': (bool(CFG.get('voltage_enabled')), '' if CFG.get('voltage_enabled') else f"filterbank generation is disabled on {CFG['station']}"),
             'bliss': (bool(CFG.get('bliss_enabled')), '' if CFG.get('bliss_enabled') else (CFG.get('bliss_disabled_reason') or 'BLISS disabled')),
-            'transientx': (bool(CFG.get('transientx_enabled')), '' if CFG.get('transientx_enabled') else f"TransientX runs are disabled on {CFG['station']}")}
+            'transientx': (bool(CFG.get('transientx_enabled')), '' if CFG.get('transientx_enabled') else f"TransientX runs are disabled on {CFG['station']}"),
+            'spandak': (bool(CFG.get('spandak_enabled')), '' if CFG.get('spandak_enabled') else f"SPANDAK runs are disabled on {CFG['station']}")}
 
 
 # ---------------- disk usage breakdown ----------------
@@ -714,6 +845,8 @@ def pipeline_evidence(r, idx):
     for td in (d, os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'])):
         cands = glob.glob(os.path.join(td, 'transientx', 'run_*', '*.cands'))
         if cands and not ev['transientx']: ev['transientx'] = cands[0]
+        fcs = glob.glob(os.path.join(td, 'spandak', 'run_*', '*', 'FRBcand'))
+        if fcs and not ev['spandak']: ev['spandak'] = fcs[0]
     for bd in (os.path.join(d, 'bliss'), os.path.join(PRESTO_MIRROR, r['night_date'], r['dir'], 'bliss')):
         dats = glob.glob(bd + '/*.dat')
         if dats and not ev['bliss']: ev['bliss'] = dats[0]
@@ -1078,12 +1211,12 @@ class H(BaseHTTPRequestHandler):
             try:
                 req = json.loads(self.rfile.read(n))
                 kind = req.get('kind')
-                if kind not in ('voltage', 'bliss', 'transientx'): return self.err(400, 'unknown kind')
+                if kind not in ('voltage', 'bliss', 'transientx', 'spandak'): return self.err(400, 'unknown kind')
                 r = find_row(req['night_date'], req['dir'])
                 if r is None: return self.err(404, 'scan not found')
-                if kind == 'transientx':
+                if kind in ('transientx', 'spandak'):
                     with _submit_lock:
-                        spec = tx_spec(r, req.get('params', {}))
+                        spec = (tx_spec if kind == 'transientx' else spk_spec)(r, req.get('params', {}))
                         job = presto_queue.submit(spec)
                     return self.send(200, json.dumps(presto_queue.status(spec['key']) or job).encode())
                 key = presto_queue.make_key(kind, r['night_date'], r['dir'])
@@ -1156,6 +1289,29 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, json.dumps([os.path.basename(f)[:-5] for f in glob.glob(PEERS + '/*.json')]).encode())
             if u.path in ('/transientx', '/transientx.html'):
                 return self.send(200, open(os.path.join(HERE, 'transientx.html'), 'rb').read(), 'text/html; charset=utf-8')
+            if u.path in ('/spandak', '/spandak.html'):
+                return self.send(200, open(os.path.join(HERE, 'spandak.html'), 'rb').read(), 'text/html; charset=utf-8')
+            if u.path == '/api/spk/info':
+                r = find_row(q['night_date'], q['dir'])
+                if r is None: return self.err(404, 'scan not found')
+                info = {k: r[k] for k in ('station', 'night_date', 'id', 'dir', 'utc_start', 'status', 'bandpass_bug', 'ra_deg', 'dec_deg', 'fil_tobs_s')}
+                info.update(defaults=SPK_DEFAULTS, limits=SPK_LIMITS, enabled=run_flags()['spandak'])
+                try:
+                    src = tx_source(r); h = inventory.read_header(src)
+                    flow, ftop, df, dt = ddplan_mod.band_from_header(h)
+                    info.update(source=src, band=[flow, ftop], df=df, dt_ms=dt, nchans=h['nchans'], nbits=h['nbits'],
+                                dm_max={str(f): spk_dm_max(h, f) for f in (1, 2, 4, 8, 16, 32, 64) if h['nchans'] % f == 0})
+                except ValueError as e:
+                    info.update(source='', error=str(e))
+                return self.send(200, json.dumps(info).encode())
+            if u.path == '/api/spk/runs':
+                pref = presto_queue.make_key('spandak', q['night_date'], q['dir']) + '#'
+                runs = []
+                for j in sorted((j for j in presto_queue.all_jobs() if j['key'].startswith(pref)), key=lambda j: j['created'], reverse=True):
+                    st = presto_queue.status(j['key'])
+                    if st['id'] != j['id']: continue          # only the newest submission per parameter set
+                    runs.append(dict(st, outputs=spk_outputs(j['workdir'])))
+                return self.send(200, json.dumps(runs).encode())
             if u.path == '/api/tx/info':
                 r = find_row(q['night_date'], q['dir'])
                 if r is None: return self.err(404, 'scan not found')
@@ -1225,6 +1381,11 @@ class H(BaseHTTPRequestHandler):
                 if cat not in ('all', 'notable', *GROUPS): return self.err(400, 'bad cat')
                 top = min(int(q.get('top', 2000)), 10000)
                 return self.send(200, cached(f'simbad|{ra:.4f}|{dec:.4f}|{radius}|{cat}|{top}', '.json', lambda: simbad(ra, dec, radius, cat, top)))
+            if u.path == '/api/gaia':
+                ra, dec = float(q['ra']), float(q['dec'])
+                radius = round(min(float(q.get('r', BEAM_FWHM / 2)), 3.0), 4)
+                top = min(int(q.get('top', 5000)), 20000)
+                return self.send(200, cached(f'gaia|{ra:.4f}|{dec:.4f}|{radius}|{top}', '.json', lambda: gaia(ra, dec, radius, top)))
             if u.path == '/api/sky':
                 ra, dec = float(q['ra']), float(q['dec'])
                 fov = min(float(q.get('fov', 6.6)), 20.0)
@@ -1256,5 +1417,7 @@ if __name__ == '__main__':
         threading.Thread(target=presto_queue.worker, args=('bliss', 0), daemon=True).start()
     if CFG.get('transientx_enabled'):
         threading.Thread(target=presto_queue.worker, args=('transientx', 0), daemon=True).start()
+    if CFG.get('spandak_enabled'):
+        threading.Thread(target=presto_queue.worker, args=('spandak', 0), daemon=True).start()
     print(f"LOFTS explorer ({CFG['station']}) on http://127.0.0.1:{a.port}/", flush=True)
     ThreadingHTTPServer(('127.0.0.1', a.port), H).serve_forever()

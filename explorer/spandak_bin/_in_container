@@ -1,0 +1,7 @@
+#!/bin/bash
+# Runs the tool named by this link's file name inside the pulsar container, for SPANDAK (spandak_job.sh puts this
+# directory first in PATH). heimdall/coincidencer/header/rfifind are not on the host; they are in PRESTO_CONTAINER.
+# --nv for heimdall (GPU); LD_LIBRARY_PATH = PRESTO_LIBS (the Intel runtime path PRESTO needs in that image).
+C=${PRESTO_CONTAINER:-/datax2/obs/singularity/pulsar-gpu-dsp_latest.simg}
+LIBS=${PRESTO_LIBS:-/opt/intel/oneapi/compiler/2021.1-beta10/linux/compiler/lib/intel64_lin:/home/soft/presto/lib:/usr/local/lib}
+exec singularity exec --nv --bind "${LOFTS_BIND:-/datax,/datax2}" --env LD_LIBRARY_PATH=$LIBS "$C" "$(basename "$0")" "$@"
