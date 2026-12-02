@@ -57,6 +57,10 @@ svg .lab { fill: var(--text); }
 .meters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 @media (max-width: 520px) { .meters { grid-template-columns: 1fr; } }
 .meter .k { color: var(--muted); font-size: 12px; }
+.cores { display: flex; flex-wrap: wrap; gap: 3px; margin: 8px 0 4px; }
+.cores i { width: 16px; height: 16px; border-radius: 3px; background: var(--track); position: relative; overflow: hidden; }
+.cores i b { position: absolute; left: 0; right: 0; bottom: 0; background: var(--s1); }
+.cpuprocs { margin-top: 6px; } .cpuprocs table { width: 100%; } .cpuprocs td.cmd { font-family: ui-monospace, monospace; font-size: 11px; word-break: break-all; }
 .meter .v { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .meter .bar { min-width: 0; }
 .meter .bar span.warn { background: var(--warn); }
@@ -160,7 +164,7 @@ a { color: var(--accent); }
   <div class="controls">
     <input type="search" id="q" placeholder="Filter: id, date, flag…" aria-label="Text filter">
     <select id="fStation" aria-label="Station"><option value="">All stations</option></select>
-    <select id="fKind" aria-label="Kind"><option value="">All kinds</option><option>survey</option><option>other</option></select>
+    <select id="fKind" aria-label="Kind"><option value="">All kinds</option></select>
     <select id="fStatus" aria-label="Status"><option value="">All statuses</option></select>
     <select id="fBug" aria-label="Bandpass bug"><option value="">Any bandpass bug</option></select>
     <select id="fPipe" aria-label="Pipeline"><option value="">Any pipeline state</option></select>
@@ -175,6 +179,13 @@ a { color: var(--accent); }
     <div class="stgroups" id="stgroups" aria-label="Computer and disk status, one column per station"></div>
     <div class="tiles" id="tiles"></div>
     <div class="charts">
+      <div class="card">
+        <h2>.0000 filterbanks at each station</h2>
+        <div class="note" id="vennNote"></div>
+        <div class="legend" id="vennLegend"></div>
+        <svg id="venn" viewBox="0 0 640 260" role="img" aria-label="Venn diagram of scans with a .0000 filterbank at each station"></svg>
+        <div class="note" id="vennFoot"></div>
+      </div>
       <div class="card">
         <h2>Sky coverage, galactic coordinates</h2>
         <div class="note">Hammer–Aitoff, l = 0 at centre and increasing to the left. One dot per scan boresight; click a dot to open its row.</div>
@@ -199,6 +210,8 @@ a { color: var(--accent); }
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <h2 style="font-size:15px;margin:0">Active jobs</h2>
       <button id="histBtn" aria-expanded="false" aria-controls="history">Job history</button>
+      <button id="batchBtn" title="Queue filterbank generation for every scan whose voltages are not yet processed, on each connected station">Queue all unprocessed voltages…</button>
+      <span class="note" id="batchNote"></span>
     </div>
     <div class="note">Every pipeline stage currently running on each connected station. Refreshes every 20 s.</div>
     <div class="jobs" id="jobs"></div>
@@ -346,6 +359,7 @@ async function loadJobs() {
     if (s.mode !== 'live') { s.jobs = null; s.sys = null; continue; }
     try { s.jobs = await getJSON((s.base || '') + '/api/jobs', 8000); } catch (e) { s.jobs = null; }
     try { s.sys = await getJSON((s.base || '') + '/api/system', 8000); } catch (e) { s.sys = null; }
+    try { s.me = await getJSON((s.base || '') + '/api/me', 8000); } catch (e) { s.me = null; }
   }
 }
 
@@ -373,7 +387,7 @@ function rebuildRows() {
     const others = (byKey[r.night_date + '|' + r.id] || []).filter(o => o.station !== r.station &&
       (t === null || !o.utc_start || Math.abs(Date.parse(o.utc_start + 'Z') - t) <= 1800e3));
     r.both = others.length ? 'yes' : '';
-    r._pairs = others.map(o => o.station);
+    r._pairs = others.map(o => o.station); r._partners = others;
   });
 }
 
@@ -422,7 +436,10 @@ function renderJobs() {
     const pq = j.presto_queue;
     const pql = pq && pq.queued.length ? `PRESTO folds waiting: ${pq.queued.join(', ')}` : '';
     const disks = j.disks.map(d => `${esc(d.path)} ${d.free_tb} TB free (${d.used_pct}% used)`).join(' · ');
-    return `<div class="card"><h2>${esc(name)} <span class="note">· ${act.length} active · checked ${hhmm(j.utc)}</span></h2>${table}<div class="note" style="margin-top:6px">${pql ? esc(pql) + '<br>' : ''}${disks}${pq ? ` · PRESTO folds so far: ${pq.done} done, ${pq.failed} failed` : ''}</div></div>`;
+    const me = s.me, meH = !me ? '' : !me.user ? `<div class="note err">Cannot tell which user you are on ${esc(name)}: jobs cannot be submitted.</div>`
+      : `<div class="note">You are <b>${esc(me.user)}</b> on ${esc(name)}: jobs you launch run as ${esc(me.user)}${me.user === me.server_user ? ' (the server account)' :
+          me.runner_ok ? ' through your job runner (running)' : `, but <span class="err">${esc(me.runner)}</span>. Start it once on ${esc(name)}: <code>${esc(me.start)}</code> (or add that line to ~/.ssh/rc)`}.</div>`;
+    return `<div class="card"><h2>${esc(name)} <span class="note">· ${act.length} active · checked ${hhmm(j.utc)}</span></h2>${meH}${table}<div class="note" style="margin-top:6px">${pql ? esc(pql) + '<br>' : ''}${disks}${pq ? ` · PRESTO folds so far: ${pq.done} done, ${pq.failed} failed` : ''}</div></div>`;
   }).join('');
 }
 
@@ -465,6 +482,8 @@ function stSlot(name, kind) {   // per-station column: system card, disk cards, 
   }
   return col.querySelector(`[data-k="${kind}"]`);
 }
+const sysOpen = {};     // keep the processes list open across the 20 s refresh
+document.addEventListener('toggle', e => { if (e.target.classList && e.target.classList.contains('cpuprocs')) sysOpen[e.target.dataset.st] = e.target.open; }, true);
 function renderSys() {
   Object.entries(stations).sort().forEach(([name, s]) => stSlot(name, 'sys').innerHTML = sysCard(name, s));
 }
@@ -488,7 +507,15 @@ function sysCard(name, s) {
       ms.push(a ? meter(`Disk ${esc(h.disk)}`, a.busy_pct, a.busy_pct.toFixed(0) + '% busy', `read ${MBs(a.read_mbs)} · write ${MBs(a.write_mbs)} · ${esc(h.device)}, over ${a.window_s} s`)
                 : meter(`Disk ${esc(h.disk)}`, 0, 'n/a', 'activity not available'));
     });
-    return `<div class="card"><h2>${esc(name)} system <span class="note">· checked ${hhmm(y.utc)}</span></h2><div class="meters">${ms.join('')}</div></div>`;
+    const cores = (c.cores || []).map((p, i) => `<i title="CPU ${i}: ${p.toFixed(0)}% busy"><b style="height:${Math.min(100, Math.max(0, p)).toFixed(0)}%"></b></i>`).join('');
+    const pr = c.procs || [];
+    const procT = pr.length ? `<table><tr><th>User</th><th>CPU</th><th>Core</th><th>Process</th></tr>${pr.map(x =>
+        `<tr><td>${esc(x.user)}</td><td class="num">${x.cpu_pct.toFixed(0)}%</td><td class="num">${x.core ?? ''}</td><td class="cmd">${x.job ? `<b>${esc(x.job)}</b><br>` : ''}${esc(x.cmd)}</td></tr>`).join('')}</table>`
+      : `<div class="note">${c.procs_error ? esc(c.procs_error) : 'No process above 5% CPU.'}</div>`;
+    const gp = (y.gpus || []).filter(g => (g.procs || []).length).map(g => `GPU ${esc(g.index)}: ${g.procs.map(x => `${esc(x.name)} (${esc(x.user)}, pid ${x.pid}${x.mem_mib != null ? ', ' + (x.mem_mib / 1024).toFixed(1) + ' GiB' : ''})`).join(', ')}`).join(' · ');
+    const coreH = cores ? `<div class="note" style="margin-top:8px">CPU threads (${c.cores.length}), height = % busy over 0.5 s; hover for the number</div><div class="cores">${cores}</div>` : '';
+    return `<div class="card"><h2>${esc(name)} system <span class="note">· checked ${hhmm(y.utc)}</span></h2><div class="meters">${ms.join('')}</div>${coreH}
+      <details class="cpuprocs" data-st="${esc(name)}"${sysOpen[name] ? ' open' : ''}><summary>Processes using CPU now (${pr.length})${gp ? ' · GPU processes' : ''}</summary>${procT}${gp ? `<div class="note" style="margin-top:6px">${gp}</div>` : ''}</details></div>`;
   }
 }
 function renderDisks() {
@@ -569,7 +596,7 @@ function fillFilters() {
     const cur = sel.value, vals = [...new Set(rows.map(r => r[field]).filter(Boolean))].sort();
     sel.length = 1; vals.forEach(v => sel.add(new Option(v, v))); sel.value = cur;
   };
-  fill($('#fStation'), 'station'); fill($('#fStatus'), 'status'); fill($('#fBug'), 'bandpass_bug');
+  fill($('#fStation'), 'station'); fill($('#fKind'), 'kind'); fill($('#fStatus'), 'status'); fill($('#fBug'), 'bandpass_bug');
   const fp = $('#fPipe');
   if (fp.length === 1) PIPES.forEach(([k, lab]) => { fp.add(new Option(`${lab}: outputs found`, k + ':y')); fp.add(new Option(`${lab}: none found`, k + ':n')); });
 }
@@ -587,23 +614,78 @@ function filtered() {
 
 // ---------- dashboard ----------
 function tiles(list) {
-  const withFil = list.filter(r => r.fil_products);
+  const lofts = list.filter(r => !r.project), nproj = list.length - lofts.length;
+  const stns = [...new Set(rows.filter(r => !r.project).map(r => r.station))].sort();
+  const short = st => st.replace(/\d+$/, '');
+  const withFil = lofts.filter(r => r.fil_products);
   const hours = withFil.reduce((s, r) => s + (parseFloat(r.fil_tobs_s) || 0), 0) / 3600;
-  const survey = list.filter(r => r.kind === 'survey');
+  const survey = lofts.filter(r => r.kind === 'survey');
   const surveyFil = survey.filter(r => r.fil_products);
-  const pending = list.filter(r => r.status === 'unprocessed_real_voltages').length;
-  const bugged = list.filter(r => r.bandpass_bug === 'BUGGED').length, clean = list.filter(r => r.bandpass_bug === 'CLEAN').length;
-  const both = list.filter(r => r.both).length;
+  const pend = lofts.filter(r => r.status === 'unprocessed_real_voltages');
+  const bugged = lofts.filter(r => r.bandpass_bug === 'BUGGED').length, clean = lofts.filter(r => r.bandpass_bug === 'CLEAN').length;
+  const per = (xs) => stns.map(st => `${short(st)} ${fmt(xs.filter(r => r.station === st).length)}`).join(' · ');
   const t = [
-    [fmt(list.length), 'scans shown'],
-    [fmt(survey.length), `survey scans (${fmt(surveyFil.length)} with filterbanks)`],
-    [hours.toFixed(1), 'hours of filterbank data'],
-    [fmt(withFil.length), 'scans with filterbanks'],
-    [fmt(pending), 'scans with voltages not yet processed'],
-    [`${fmt(bugged)} / ${fmt(clean)}`, 'bandpass bug: bugged / clean scans'],
-    [fmt(both), 'scans also recorded by the other station']
+    [fmt(list.length), `scans shown (both stations)${nproj ? `, incl. ${fmt(nproj)} other-project` : ''}`],
+    [fmt(survey.length), `survey scans (${fmt(surveyFil.length)} LOFTS observations with filterbanks)`],
+    [hours.toFixed(1), 'hours of filterbank data (both stations)'],
+    ...stns.map(st => [fmt(withFil.filter(r => r.station === st).length), `filterbanks on ${short(st)} (scans with filterbanks at ${st})`]),
+    ...stns.map(st => [fmt(lofts.filter(r => r.station === st).length), `observations ${short(st)} (scans recorded at ${st})`]),
+    [fmt(pend.length), `scans with voltages not yet processed (${per(pend)})`],
+    [`${fmt(bugged)} / ${fmt(clean)}`, 'bandpass bug: bugged / clean scans']
   ];
   $('#tiles').innerHTML = t.map(([v, k]) => `<div class="tile"><div class="v">${v}</div><div class="k">${esc(k)}</div></div>`).join('');
+}
+
+// Venn of LOFTS scans with a .0000 filterbank (any variant) at each station; a scan is in the overlap when its paired
+// scan at the other station (same night + id, starts within 30 min: rebuildRows) also has a .0000. Circle areas and the
+// overlap area are proportional to the counts (the overlap is counted on the first station's side).
+function venn(list) {
+  const svg = $('#venn'), stns = [...new Set(rows.filter(r => !r.project).map(r => r.station))].sort();
+  const has0 = r => (r.fil_files || []).some(f => f.product === '0000');
+  if (stns.length < 2) {
+    svg.innerHTML = ''; $('#vennLegend').innerHTML = '';
+    $('#vennNote').textContent = 'Only one station is loaded: connect the other station to compare.'; $('#vennFoot').textContent = ''; return;
+  }
+  const [A, B] = stns, lofts = list.filter(r => !r.project);
+  const a = lofts.filter(r => r.station === A && has0(r)), b = lofts.filter(r => r.station === B && has0(r));
+  const pairedWith = (r, st) => (r._partners || []).filter(o => o.station === st);
+  const aBoth = a.filter(r => pairedWith(r, B).some(has0)), bBoth = b.filter(r => pairedWith(r, A).some(has0));
+  const nA = a.length, nB = b.length, nAB = aBoth.length, onlyA = nA - nAB, onlyB = nB - bBoth.length;
+  const pendAt = (xs, st) => xs.filter(r => pairedWith(r, st).some(o => o.status === 'unprocessed_real_voltages')).length;
+  const aOnly = a.filter(r => !aBoth.includes(r)), bOnly = b.filter(r => !bBoth.includes(r));
+  const W = 640, H = 260, cy = 135, R = 105, k = R / Math.sqrt(Math.max(nA, nB, 1));
+  const rA = k * Math.sqrt(nA), rB = k * Math.sqrt(nB);
+  const lens = (d, r1, r2) => {
+    if (d >= r1 + r2) return 0; if (d <= Math.abs(r1 - r2)) return Math.PI * Math.min(r1, r2) ** 2;
+    return r1 * r1 * Math.acos((d * d + r1 * r1 - r2 * r2) / (2 * d * r1)) + r2 * r2 * Math.acos((d * d + r2 * r2 - r1 * r1) / (2 * d * r2))
+      - 0.5 * Math.sqrt((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2));
+  };
+  const target = Math.PI * k * k * nAB;
+  let lo = Math.abs(rA - rB), hi = rA + rB;
+  if (nAB === 0) lo = hi = rA + rB + 24;
+  for (let i = 0; i < 60 && hi - lo > 1e-3; i++) { const m = (lo + hi) / 2; if (lens(m, rA, rB) > target) lo = m; else hi = m; }
+  const d = (lo + hi) / 2, xA = W / 2 - (d + rB - rA) / 2 - (rA - rB) / 2, xB = xA + d;
+  const cA = css('--s1'), cB = css('--s2'), txt = css('--text'), mut = css('--muted');
+  const lab = (x, y, n, sub) => `<text x="${x.toFixed(1)}" y="${y.toFixed(1)}" text-anchor="middle" fill="${txt}" font-size="20" font-weight="650">${fmt(n)}</text>` +
+    (sub ? `<text x="${x.toFixed(1)}" y="${(y + 16).toFixed(1)}" text-anchor="middle" fill="${mut}" font-size="11">${sub}</text>` : '');
+  const leftEdgeB = xB - rB, rightEdgeA = xA + rA;
+  const xOnlyA = nAB && leftEdgeB > xA - rA ? (xA - rA + Math.max(leftEdgeB, xA - rA)) / 2 : xA;
+  const xOnlyB = nAB && rightEdgeA < xB + rB ? (Math.min(rightEdgeA, xB + rB) + xB + rB) / 2 : xB;
+  svg.innerHTML =
+    `<circle cx="${xA}" cy="${cy}" r="${rA}" fill="${cA}" fill-opacity=".28" stroke="${cA}" stroke-width="2"><title>${A}: ${nA} scans with a .0000</title></circle>` +
+    `<circle cx="${xB}" cy="${cy}" r="${rB}" fill="${cB}" fill-opacity=".28" stroke="${cB}" stroke-width="2"><title>${B}: ${nB} scans with a .0000</title></circle>` +
+    `<text x="${xA}" y="${cy - rA - 8}" text-anchor="middle" fill="${txt}" font-size="13">${A} · ${fmt(nA)}</text>` +
+    `<text x="${xB}" y="${cy - rB - 8}" text-anchor="middle" fill="${txt}" font-size="13">${B} · ${fmt(nB)}</text>` +
+    lab(xOnlyA, cy, onlyA, `${A} only`) + lab(xOnlyB, cy, onlyB, `${B} only`) +
+    (nAB ? lab((Math.max(xA - rA, leftEdgeB) + Math.min(rightEdgeA, xB + rB)) / 2, cy, nAB, 'both') : '');
+  $('#vennLegend').innerHTML = `<span><i style="background:${cA}"></i>${esc(A)}</span><span><i style="background:${cB}"></i>${esc(B)}</span>`;
+  $('#vennNote').textContent = 'LOFTS scans with a .0000 filterbank (original, bugged, diced or partial). Overlap: the same scan at the other station (same night and ID, starts within 30 min) also has a .0000. Areas are to scale.';
+  const foot = [];
+  if (nAB !== bBoth.length) foot.push(`${bBoth.length} ${B} scans are in the overlap (some scans pair with more than one).`);
+  const pa = pendAt(aOnly, B), pb = pendAt(bOnly, A);
+  if (pa) foot.push(`${pa} of the ${A}-only scans have voltages not yet processed at ${B}.`);
+  if (pb) foot.push(`${pb} of the ${B}-only scans have voltages not yet processed at ${A}.`);
+  $('#vennFoot').textContent = foot.join(' ');
 }
 
 function skymap(list) {
@@ -709,7 +791,7 @@ $('#map').addEventListener('click', e => {
 // ---------- table ----------
 function render() {
   const list = filtered();
-  tiles(list); skymap(list); bugchart(list); pipechart(list);
+  tiles(list); venn(list); skymap(list); bugchart(list); pipechart(list);
   $('#thead').innerHTML = COLS.map(([lab, key]) =>
     `<th data-k="${key == null ? '' : key}" class="${key === sortKey ? 'sorted' : ''}">${lab}${key === sortKey ? (sortDir > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('');
   const isNum = Object.fromEntries(COLS.filter(c => c[2] === 'num').map(c => [c[1], 1]));
@@ -762,7 +844,7 @@ function filesHTML(r) {
       `<tr><td>${esc(f.product)}${f.variant !== 'original' ? ' · ' + esc(f.variant) : ''}</td><td><code>${esc(f.path)}</code></td><td class="num">${gb(f.size)}</td></tr>`).join('')}</table>`
     : '<div class="note">No filterbanks for this scan.</div>';
   const vctl = `<div class="row-controls" style="margin-top:8px"><button class="runpresto runbtn" data-kind="voltage">Generate filterbanks from these voltages</button><span class="runstat" data-kind="voltage"></span></div>
-    <div class="note">Runs LOFTS-Scripts/pipeline/filterbank-gen-lofts.sh on a staged copy of this scan (filterbank-gen-partial.sh if only lanes 0..n-1 exist), exactly as the processing queue does, including its usual Slack bandpass upload. Waits until no other extraction is running, the current processing queue is finished and ≥ 2.5 TB is free.</div>
+    <div class="note">Runs LOFTS-Scripts/pipeline/filterbank-gen-lofts.sh on a staged copy of this scan (filterbank-gen-partial.sh if only lanes 0..n-1 exist), exactly as the processing queue does, including its usual Slack bandpass upload. Jobs run in parallel, one per free GPU of the station (each pinned to its GPU), and wait until a GPU is free, the station's own processing queue is finished and the free disk is at least 2.5 TB for every job running plus this one.</div>
     <pre class="prestolog runlog" data-kind="voltage" hidden></pre>`;
   return `<div class="section files"><h3>1 · Files on ${esc(r.station)}</h3><h3 style="font-weight:600;color:var(--muted);font-size:12px">Voltages</h3>${vt}${vctl}<h3 style="font-weight:600;color:var(--muted);font-size:12px;margin-top:10px">Filterbanks</h3>${ft}</div>`;
 }
@@ -901,7 +983,7 @@ function fillDetail(td, r) {
   let pollT = null;
   function prestoUI(info) {
     const foldable = st.atnf.filter(p => p.foldable).length;
-    const why = r._base === null ? `${r.station} is not connected` : !r._presto ? `PRESTO runs are disabled on ${r.station}` :
+    const why = r.project ? projNote(r) : r._base === null ? `${r.station} is not connected` : !r._presto ? `PRESTO runs are disabled on ${r.station}` :
       !has0001 ? 'no .0001 filterbank for this scan' : !foldable ? 'no ATNF pulsars with F0 and DM in the field' : '';
     const j = info && info.job;
     btn.textContent = `Run PRESTO fold (${foldable} pulsar${foldable === 1 ? '' : 's'})`;
@@ -1000,22 +1082,22 @@ function fillDetail(td, r) {
   { const b = td.querySelector('.txopen'), n = td.querySelector('.txnote');
     const has1 = (r.fil_files || []).some(f => f.product === '0001' && ['original', 'diced', 'partial'].includes(f.variant));
     const fl = (r._flags || {}).transientx;
-    const why = r._base === null ? `${r.station} is not connected` : (fl && !fl[0]) ? fl[1] : !has1 ? 'no .0001 filterbank' : '';
+    const why = r.project ? projNote(r) : r._base === null ? `${r.station} is not connected` : (fl && !fl[0]) ? fl[1] : !has1 ? 'no .0001 filterbank' : '';
     b.disabled = !!why; n.textContent = why ? ' ' + why : ' set parameters, see the DM plan, launch and view results in a new window';
     b.onclick = () => window.open(`${r._base}/transientx?night_date=${encodeURIComponent(r.night_date)}&dir=${encodeURIComponent(r.dir)}`, '_blank', 'noopener'); }
   { const b = td.querySelector('.spkopen'), n = td.querySelector('.spknote');
     const has1 = (r.fil_files || []).some(f => f.product === '0001' && ['original', 'diced', 'partial'].includes(f.variant));
     const fl = (r._flags || {}).spandak;
-    const why = r._base === null ? `${r.station} is not connected` : (fl && !fl[0]) ? fl[1] : !has1 ? 'no .0001 filterbank' : '';
+    const why = r.project ? projNote(r) : r._base === null ? `${r.station} is not connected` : (fl && !fl[0]) ? fl[1] : !has1 ? 'no .0001 filterbank' : '';
     b.disabled = !!why; n.textContent = why ? ' ' + why : ' Heimdall + SPANDAK candidate sifting on the .0001: set parameters, launch and view candidates in a new window';
     b.onclick = () => window.open(`${r._base}/spandak?night_date=${encodeURIComponent(r.night_date)}&dir=${encodeURIComponent(r.dir)}`, '_blank', 'noopener'); }
-  setupRunner(td, r, 'voltage', () => r.status !== 'unprocessed_real_voltages' ? 'no unprocessed voltages for this scan' :
+  setupRunner(td, r, 'voltage', () => r.project ? projNote(r) : r.status !== 'unprocessed_real_voltages' ? 'no unprocessed voltages for this scan' :
     /in_progress/.test(r.flags) ? 'this scan is being processed now' : '');
   td.querySelectorAll('.setiopen').forEach(b => {
     const k = b.dataset.kind, n = td.querySelector(`.setinote[data-kind="${k}"]`);
     const f0 = (r.fil_files || []).filter(f => f.product === '0000').map(f => f.variant);
     const fl = (r._flags || {})[k];
-    const why = r._base === null ? `${r.station} is not connected` : (fl && !fl[0]) ? fl[1]
+    const why = r.project ? projNote(r) : r._base === null ? `${r.station} is not connected` : (fl && !fl[0]) ? fl[1]
       : r.bandpass_bug === 'BUGGED' ? (f0.includes('diced') ? '' : 'bandpass-bug scan without a _diced .0000 yet')
       : f0.includes('original') ? '' : 'no .0000 filterbank';
     b.disabled = !!why;
@@ -1023,6 +1105,8 @@ function fillDetail(td, r) {
     b.onclick = () => window.open(`${r._base}/${k}?night_date=${encodeURIComponent(r.night_date)}&dir=${encodeURIComponent(r.dir)}`, '_blank', 'noopener');
   });
 }
+
+function projNote(r) { return `${r.project} files (tagged ${r.kind}): listed only, no runs from the explorer`; }
 
 // generic Run button: POST {base}/api/run {kind}, poll GET {base}/api/run?kind=... while queued/running
 function setupRunner(td, r, kind, localCheck) {
@@ -1034,7 +1118,7 @@ function setupRunner(td, r, kind, localCheck) {
   const url = () => `${r._base}/api/run?kind=${kind}&night_date=${encodeURIComponent(r.night_date)}&dir=${encodeURIComponent(r.dir)}`;
   function ui(info) {
     const flag = (r._flags || {})[kind];
-    const why = r._base === null ? `${r.station} is not connected` : (flag && !flag[0]) ? flag[1] : (info && info.enabled === false) ? info.reason : localCheck();
+    const why = r.project ? projNote(r) : r._base === null ? `${r.station} is not connected` : (flag && !flag[0]) ? flag[1] : (info && info.enabled === false) ? info.reason : localCheck();
     const j = info && info.job;
     btn.textContent = j && j.state === 'failed' ? 'Retry' : label;
     btn.disabled = !!why || (j && ['queued', 'running', 'done'].includes(j.state));
@@ -1155,6 +1239,35 @@ $('#tbody').onclick = e => {
   if (open.has(k)) { open.delete(k); detailCache.delete(k); } else open.add(k);
   render();
 };
+// Batch: every scan whose voltages are not yet processed, on each connected station. Preview first (dry run), then one
+// confirmation per station; the station's queue then runs them one per free GPU.
+$('#batchBtn').onclick = async () => {
+  const note = $('#batchNote'), out = [];
+  note.textContent = ' checking…';
+  for (const [name, s] of Object.entries(stations).sort()) {
+    if (s.mode !== 'live') { out.push(`${name}: not connected`); continue; }
+    try {
+      const post = async dry => { const r = await fetch((s.base || '') + '/api/run/batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'voltage', dry }) });
+        const j = await r.json(); if (!r.ok || j.error) throw new Error(j.error || r.status); return j; };
+      const p = await post(true);
+      const reasons = {}; p.skipped.forEach(x => reasons[x.reason] = (reasons[x.reason] || 0) + 1);
+      const rs = Object.entries(reasons).sort((x, y) => y[1] - x[1]).map(([k, n]) => `  ${n} × ${k}`).join('\n');
+      if (p.runner_note) out.push(`${name}: ${p.runner_note}`);
+      if (!p.would_queue.length) { out.push(`${name}: nothing to queue (${p.already.length} already queued/running/done, ${p.skipped.length} cannot run)`); continue; }
+      const msg = `${name}: queue filterbank generation for ${p.would_queue.length} scan(s)?\n\n` +
+        `Runs ${p.slots} at a time (GPU${p.gpus.length === 1 ? '' : 's'} ${p.gpus.join(', ') || 'none found'}); each job needs ${p.min_free_tb_per_job} TB free while running (${p.free_tb} TB free now).\n` +
+        `First: ${p.would_queue.slice(0, 5).map(x => x.scan).join(', ')}${p.would_queue.length > 5 ? ', …' : ''}\n` +
+        `Jobs run as ${p.user}.${p.runner_note ? ' ' + p.runner_note : ''}\n` +
+        `${p.already.length} already queued, running or done.` + (p.skipped.length ? `\n${p.skipped.length} cannot run:\n${rs}` : '');
+      if (!confirm(msg)) { out.push(`${name}: cancelled`); continue; }
+      const q = await post(false);
+      out.push(`${name}: ${q.queued.length} queued${q.skipped.length ? `, ${q.skipped.length} could not be` : ''}`);
+    } catch (e) { out.push(`${name}: ${e.message}`); }
+  }
+  note.textContent = ' ' + out.join(' · ');
+  loadJobs().then(renderJobs);
+};
+
 ['#q', '#fStation', '#fKind', '#fStatus', '#fBug', '#fPipe', '#fBoth', '#fPlots', '#fCoords'].forEach(s => $(s).addEventListener('input', render));
 $('#reload').onclick = () => refresh(true);
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);

@@ -13,7 +13,28 @@ the IE613 value as the default, and gate a job kind with `<kind>_enabled` (+ an 
 
 Keys read from the site file (besides station names and data roots): `python`, `disks` (also the
 singularity bind list, `$LOFTS_BIND`), `presto_container`, `presto_ld_library_path`, `transientx_container`,
-`bliss_container`, `bliss_device`, `turboseti_gpu` (needs cupy in the site python: IE613 has cupy-cuda110 12.3.0 for its CUDA 11.0 toolkit; runs turboSETI `-g y -S n`, double precision as in the earlier study), `barycentre_exe`, `bary_site`, `udp_host`, `peers`, `state_dir`, `raid_prom` (RAID status file for the drive-health grid, default /var/run/prometheus/megacli.prom), `*_enabled`.
+`bliss_container`, `bliss_device`, `turboseti_gpu` (needs cupy in the site python: IE613 has cupy-cuda110 12.3.0 for its CUDA 11.0 toolkit; runs turboSETI `-g y -S n`, double precision as in the earlier study), `barycentre_exe`, `bary_site`, `udp_host`, `peers`, `state_dir`, `raid_prom` (RAID status file for the drive-health grid, default /var/run/prometheus/megacli.prom), `*_enabled`,
+`voltage_gpus` ("all", the default, or a list of nvidia-smi GPU indices that filterbank-generation jobs may use; the queue runs one job per
+free GPU, pinned with CUDA_VISIBLE_DEVICES=<GPU UUID>), `voltage_max_parallel` (cap on jobs at once, default the number of GPUs),
+`voltage_min_free_tb` (free space needed per running job plus the new one), `project_fil_roots` (other projects' filterbanks to list,
+read-only: `[{"root": "/datax2/projects", "exclude": ["LOFTS"], "tags": {"dual-site-seti": "2023_paper"}}]`; each subdirectory's
+rows get kind = its tag or its name, and no runs).
+
+Each queue job runs in its own detached tmux session, `lofts-<job id>`, owned by the account that runs it (`tmux ls`,
+`tmux attach -t lofts-<job id>`; Active jobs shows the name). Output also goes to the job log, as before; the session
+closes when the job ends. Site key `job_tmux: false` goes back to plain background processes. The job's environment is
+passed in a mode-600 file that the job deletes on start (tmux 2.1 has no new-session -e), never on a command line.
+
+Jobs run as the person who launched them. The server knows who sent a request (the SSH tunnel's socket belongs to that
+user) and schedules the job (queue order, GPU, disk gate). Jobs of the server's own account run directly; anyone else's
+are handed to that user's job runner (runner.py, started with `runner.sh`, e.g. from ~/.ssh/rc), which runs them as
+that user: requests in <state_dir>/jobs/requests/<user>/ (written only by the server), heartbeat, pid files and logs in
+<state_dir>/jobs/runners/<user>/. A job waits while its user's runner is not running. The runner only runs the
+explorer job scripts (under the explorer code dir, LOFTS-Scripts/ or partial-lanes/). Other users need write
+access to the output directories.
+
+Batch: "Queue all unprocessed voltages…" (Active jobs) asks each connected station for a dry run (`POST /api/run/batch
+{kind: voltage, dry: true}`: what would be queued, what is already queued/done, and why the rest cannot run), then queues on confirmation.
 
 ## Deploy / update a station (code from git, data outside it)
 

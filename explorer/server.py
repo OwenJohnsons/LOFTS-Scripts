@@ -15,7 +15,7 @@ Cross-origin requests are accepted only from http://localhost:<port> / http://12
 Usage: python server.py [--port N]   (default: "port" in the site file, else 8765)
 """
 import os, re, sys, csv, glob, json, time, shutil, hashlib, argparse, threading, datetime, subprocess
-import urllib.parse, urllib.request
+import urllib.parse, urllib.request, pwd
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -34,6 +34,8 @@ os.environ['LOFTS_STATE'] = STATE_DIR
 # Job scripts call bare `python` (e.g. plot-bandpass.py in filterbank-gen-lofts.sh); the server's own PATH
 # can put /usr/bin/python (2.7) first, so voltage jobs get the site python's bin dir at the front of PATH (see presto_queue._run).
 os.environ['LOFTS_PYBIN'] = os.path.dirname(CFG.get('python') or sys.executable)
+# queue jobs run in their own tmux session (tmuxjob.py) unless the site file says "job_tmux": false
+os.environ['LOFTS_JOB_TMUX'] = '1' if CFG.get('job_tmux', True) else '0'
 CACHE = os.path.join(STATE_DIR, 'cache')
 PEERS = os.path.join(CACHE, 'peers')
 MIRROR = os.path.join(STATE_DIR, 'plots')        # plots made by plot_missing.py for non-writable scan dirs
@@ -263,6 +265,31 @@ PIPE = f'{ROOT}/LOFTS-Scripts/pipeline'
 PARTIAL = f'{ROOT}/partial-lanes/filterbank-gen-partial.sh'
 
 
+def requester(h):
+    """Unix user behind an HTTP request. Browsers reach the server through an SSH tunnel, whose connection to the
+    server is made by that user's own sshd process, so the client end of the TCP connection (local port = the
+    request's source port, remote port = the server's port) is owned by that user's uid in /proc/net/tcp[6].
+    None when the request is not from this machine or the socket cannot be found."""
+    host, port = h.client_address[:2]
+    if host not in ('127.0.0.1', '::1', '::ffff:127.0.0.1'): return None
+    sport = h.server.server_address[1]
+    for fn in ('/proc/net/tcp', '/proc/net/tcp6'):
+        for ln in _rd(fn).splitlines()[1:]:
+            p = ln.split()
+            try:
+                if int(p[1].rsplit(':', 1)[1], 16) == port and int(p[2].rsplit(':', 1)[1], 16) == sport:
+                    return pwd.getpwuid(int(p[7])).pw_name
+            except (IndexError, ValueError, KeyError):
+                continue
+    return None
+
+
+def runner_note(user):
+    if not user or user == presto_queue.ME: return ''
+    ok, why = presto_queue.runner_state(user)
+    return '' if ok else f"{why}: the job waits until it runs (on {CFG['station']}: {os.path.join(HERE, 'runner.sh')})"
+
+
 def busy_elsewhere(r):
     """Is this scan already being handled outside the explorer queue (running script, or a run_queue still to reach it)?"""
     ps = subprocess.run(['ps', '-e', '-o', 'args='], capture_output=True, text=True).stdout
@@ -300,7 +327,9 @@ def stage_scan(r, lanes, header):
     return scan
 
 
-def voltage_spec(r):
+def voltage_spec(r, dry=False):
+    """dry: check only, without creating the staging symlink tree (batch preview)."""
+    if r.get('project'): raise ValueError('other-project files are listed only')
     if not CFG.get('voltage_enabled'): raise ValueError(f"filterbank generation is disabled on {CFG['station']}")
     if r['status'] != 'unprocessed_real_voltages': raise ValueError(f"status is {r['status']}: no unprocessed voltages")
     if 'in_progress' in r['flags']: raise ValueError('this scan is being processed now')
@@ -320,6 +349,7 @@ def voltage_spec(r):
                 detail=f"{n} of 4 lanes · header {r['voltage_header']} · {free:.1f} TB free at submit")
     code = CFG.get('sheet_station', CFG['station'][:2])
     if n == 4:
+        if dry: return dict(spec, cmd=['filterbank-gen-lofts.sh'], lanes=n)
         scan = stage_scan(r, use, r['voltage_header'])
         spec.update(cmd=['bash', f'{PIPE}/filterbank-gen-lofts.sh', scan, code], cwd=PIPE,
                     detail=spec['detail'] + f' · filterbank-gen-lofts.sh on {scan}')
@@ -334,15 +364,96 @@ def voltage_spec(r):
     return spec
 
 
-def voltage_gate():
-    ps = subprocess.run(['ps', '-e', '-o', 'args='], capture_output=True, text=True).stdout
-    if re.search(r'lofar_udp_extractor |(^|/)rawspec ', ps, re.M): return False, 'another extraction / rawspec is running'
+def gpu_table():
+    """[(index, uuid)] of this machine's GPUs from nvidia-smi; [] when there is none or nvidia-smi fails."""
+    try:
+        out = subprocess.run(['nvidia-smi', '--query-gpu=index,uuid', '--format=csv,noheader'], capture_output=True, text=True, timeout=20).stdout
+        return [(int(a), b.strip()) for a, b in (l.split(',', 1) for l in out.splitlines() if ',' in l)]
+    except Exception:
+        return []
+
+
+def voltage_gpus():
+    """GPUs that filterbank-generation jobs may use: site key voltage_gpus, "all" (default) or a list of nvidia-smi indices."""
+    allowed = CFG.get('voltage_gpus', 'all')
+    return [g for g in gpu_table() if allowed == 'all' or g[0] in allowed]
+
+
+def voltage_slots():
+    """Filterbank-generation jobs run at once: one per usable GPU, at most voltage_max_parallel (site key).
+    No GPU found by nvidia-smi: 1, the earlier one-at-a-time behaviour."""
+    n = len(voltage_gpus()) or 1
+    return max(1, min(n, int(CFG.get('voltage_max_parallel', n))))
+
+
+EXTRACT_RE = re.compile(r'lofar_udp_extractor |(^|/)rawspec |filterbank-gen-(lofts|partial)\.sh')
+
+
+def outside_extractions():
+    """Extraction / rawspec runs not started by this queue, counted per process session (one manual run = one)."""
+    ours = {j['pid'] for j in presto_queue.running_jobs('voltage') if j.get('pid')}
+    ps = subprocess.run(['ps', '-e', '-o', 'sid=', '-o', 'args='], capture_output=True, text=True).stdout
+    sids = set()
+    for l in ps.splitlines():
+        sid, _, args = l.strip().partition(' ')
+        if EXTRACT_RE.search(args) and sid.isdigit() and int(sid) not in ours: sids.add(int(sid))
+    return len(sids)
+
+
+def voltage_assign(running):
+    """A GPU for the next job: one in voltage_gpus that no running queue job holds and no rawspec outside the
+    queue is using (nvidia-smi compute apps). Passed by UUID, as nvidia-smi and CUDA may number GPUs differently."""
+    gl = voltage_gpus()
+    if not gl: return {}, {}, ''                           # no GPU information: rawspec picks its default device, as before
+    held = {j.get('gpu') for j in running}
+    try:
+        apps = subprocess.run(['nvidia-smi', '--query-compute-apps=gpu_uuid,process_name', '--format=csv,noheader'],
+                              capture_output=True, text=True, timeout=20).stdout
+        busy = {a.split(',')[0].strip() for a in apps.splitlines() if 'rawspec' in a}
+    except Exception:
+        busy = set()
+    for i, uuid in gl:
+        if i not in held and uuid not in busy:
+            return {'CUDA_VISIBLE_DEVICES': uuid}, {'gpu': i}, ''
+    return None, None, f'all {len(gl)} GPU(s) in use'
+
+
+def voltage_batch(dry=True, user=None):
+    """Every scan of this station with unprocessed voltages (status unprocessed_real_voltages), oldest night first.
+    dry: report what would be queued and why the others cannot be, without staging or queueing anything."""
+    if not CFG.get('voltage_enabled'): raise ValueError(f"filterbank generation is disabled on {CFG['station']}")
+    p = STATE['payload']
+    if not p: raise ValueError('inventory not ready yet')
+    cand = sorted((r for r in p['rows'] if r['status'] == 'unprocessed_real_voltages' and not r.get('project')),
+                  key=lambda r: (r['night_date'], r['utc_start'], r['dir']))
+    out = dict(station=CFG['station'], dry=dry, user=user, runner_note=runner_note(user), slots=voltage_slots(), gpus=[g[0] for g in voltage_gpus()],
+               free_tb=round(shutil.disk_usage(ROOT).free / 1e12, 2), min_free_tb_per_job=CFG.get('voltage_min_free_tb', 2.5),
+               queued=[], would_queue=[], already=[], skipped=[])
+    for r in cand:
+        scan = f"{r['night_date']}/{r['dir']}"
+        st = presto_queue.status(presto_queue.make_key('voltage', r['night_date'], r['dir']))
+        if st and st['state'] in ('queued', 'running', 'done'):
+            out['already'].append(dict(scan=scan, state=st['state'])); continue
+        try:
+            with _submit_lock:
+                spec = dict(voltage_spec(r, dry=dry), user=user)
+                if not dry: presto_queue.submit(spec)
+            out['would_queue' if dry else 'queued'].append(dict(scan=scan, id=r['id'], lanes=r['lanes_present']))
+        except ValueError as e:
+            out['skipped'].append(dict(scan=scan, reason=str(e)))
+    return out
+
+
+def voltage_gate(n_running=0):
+    ext = outside_extractions()
+    if n_running + ext >= voltage_slots():
+        return False, (f'{ext} extraction / rawspec run(s) outside the queue' if ext else 'all slots busy') + f' ({voltage_slots()} slot(s))'
     for j in active_jobs():
         if j['job'] == 'Processing queue' and 'remaining: none' not in j['text']:
             return False, f"{j['target']} still has scans to process ({j['text'].split('remaining: ')[-1]})"
-    need = CFG.get('voltage_min_free_tb', 2.5)
+    need = CFG.get('voltage_min_free_tb', 2.5) * (n_running + 1)     # voltage_min_free_tb for each job running, plus the new one
     free = shutil.disk_usage(ROOT).free / 1e12
-    if free < need: return False, f'only {free:.1f} TB free on {ROOT} (need {need} TB)'
+    if free < need: return False, f'only {free:.1f} TB free on {ROOT} (need {need:g} TB for {n_running + 1} job(s))'
     return True, ''
 
 
@@ -770,6 +881,7 @@ def disk_usage(rows):
         if sub: detail[dsk].setdefault(cat, {})[sub] = detail[dsk].setdefault(cat, {}).get(sub, 0) + n
         if path and path.startswith(ROOT + '/'): under_root += n
     for r in rows:
+        if r.get('project'): continue                 # other projects' files count as non-LOFTS data
         for f in r.get('voltage_files', []):
             if f['path'] in seen or f['size'] <= 13: continue
             seen.add(f['path'])
@@ -881,6 +993,53 @@ def disk_activity(devs):
     return out
 
 
+def _core_times():
+    out = {}
+    for ln in _rd('/proc/stat').splitlines():
+        p = ln.split()
+        if p and p[0].startswith('cpu') and p[0][3:].isdigit():
+            v = [int(x) for x in p[1:]]; out[int(p[0][3:])] = (sum(v), v[3] + (v[4] if len(v) > 4 else 0))
+    return out
+
+
+def _user_of(pid):
+    try:
+        return pwd.getpwuid(os.stat(f'/proc/{pid}').st_uid).pw_name
+    except (OSError, KeyError):
+        return '?'
+
+
+def cpu_users(n=15):
+    """Per-core busy % over ~0.5 s (from /proc/stat), and the processes using CPU now: top's second sample
+    (the first is the average since each process started), with the core each last ran on (ps psr) and, when it
+    belongs to an explorer queue job, that job (its process session id = the job's pid)."""
+    c0 = _core_times()
+    out = subprocess.run(['top', '-b', '-n', '2', '-d', '0.5', '-c', '-w', '400', '-o', '%CPU'], capture_output=True, text=True, timeout=20).stdout
+    c1 = _core_times()
+    cores = [round(100 * (1 - (c1[i][1] - c0[i][1]) / max(1, c1[i][0] - c0[i][0])), 1) for i in sorted(c1) if i in c0]
+    blk = out.split('\ntop - ')[-1].splitlines()
+    hdr = next((k for k, l in enumerate(blk) if l.strip().startswith('PID')), None)
+    procs = []
+    for l in (blk[hdr + 1:] if hdr is not None else []):
+        p = l.split(None, 11)
+        if len(p) < 12: continue
+        try: pct = float(p[8])
+        except ValueError: continue
+        if pct < 5 or len(procs) >= n: break
+        if p[11].startswith('top -b -n 2 -d 0.5'): continue        # this sampler itself
+        procs.append({'pid': int(p[0]), 'user': p[1], 'cpu_pct': pct, 'cmd': p[11][:160]})
+    if procs:
+        ps = subprocess.run(['ps', '-o', 'pid=', '-o', 'sid=', '-o', 'psr=', '-p', ','.join(str(x['pid']) for x in procs)], capture_output=True, text=True).stdout
+        info = {int(a): (int(b), int(c)) for a, b, c in (l.split() for l in ps.splitlines() if len(l.split()) == 3)}
+        jobs = {j['pid']: j for k in presto_queue.KIND_LABEL for j in presto_queue.running_jobs(k) if j.get('pid')}
+        for x in procs:
+            sid, psr = info.get(x['pid'], (None, None))
+            x['core'] = psr
+            j = jobs.get(sid)
+            x['job'] = f"{presto_queue.KIND_LABEL[presto_queue.kind_of(j)]}: {j['night_date']}/{j['dir']}" if j else ''
+    return cores, procs
+
+
 def system_status():
     """CPU, RAM (with ECC error counts), GPU and data-disk health. Cached for 10 s; cheap reads only."""
     now = time.time()
@@ -891,6 +1050,10 @@ def system_status():
     pt, pi = _CPU['prev']; _CPU['prev'] = (tot, idle)
     cpu = {'pct': round(100 * (1 - (idle - pi) / max(1, tot - pt)), 1), 'ncpu': os.cpu_count(),
            'load': [round(x, 2) for x in os.getloadavg()]}
+    try:
+        cpu['cores'], cpu['procs'] = cpu_users()
+    except Exception as e:
+        cpu['cores'], cpu['procs'], cpu['procs_error'] = [], [], f'{type(e).__name__}: {e}'
     mi = {}
     for ln in _rd('/proc/meminfo').splitlines():
         k, _, v = ln.partition(':')
@@ -911,7 +1074,16 @@ def system_status():
                 p = [x.strip() for x in ln.split(',')]
                 if len(p) < 7: continue
                 gpus.append({'index': p[0], 'name': p[1], 'util': num(p[2]), 'mem_used_mib': num(p[3]),
-                             'mem_total_mib': num(p[4]), 'temp_c': num(p[5]), 'power_w': num(p[6])})
+                             'mem_total_mib': num(p[4]), 'temp_c': num(p[5]), 'power_w': num(p[6]), 'procs': []})
+            uu = {u.strip(): i.strip() for i, u in (l.split(',', 1) for l in subprocess.run(['nvidia-smi', '--query-gpu=index,uuid', '--format=csv,noheader'],
+                  capture_output=True, text=True, timeout=10).stdout.splitlines() if ',' in l)}
+            apps = subprocess.run(['nvidia-smi', '--query-compute-apps=gpu_uuid,pid,process_name,used_memory', '--format=csv,noheader,nounits'],
+                                  capture_output=True, text=True, timeout=10).stdout
+            for ln in apps.splitlines():
+                a = [x.strip() for x in ln.split(',')]
+                if len(a) < 4 or not a[1].isdigit(): continue
+                g = next((g for g in gpus if g['index'] == uu.get(a[0])), None)
+                if g is not None: g['procs'].append({'pid': int(a[1]), 'user': _user_of(a[1]), 'name': os.path.basename(a[2]), 'mem_mib': num(a[3])})
         except Exception:
             pass
     disks = disk_device_health()
@@ -973,6 +1145,10 @@ def scan_once():
         idx = pipeline_index()
         for r in p['rows']:
             d = f"{ROOT}/{r['night_date']}/{r['dir']}"
+            if r.get('project'):
+                r['plots'] = sorted(glob.glob(os.path.join(glob.escape(r['fil_dir']), glob.escape(r['id']) + '*.png')))
+                r['spectrum_plot'] = ''; r['pipelines'] = {k: '' for k in PIPELINES}
+                continue
             r['plots'] = (sorted(glob.glob(d + '/*.png')) if os.path.isdir(d) else []) + \
                          sorted(glob.glob(os.path.join(MIRROR, r['night_date'], r['dir'], '*.png')))
             spec = f"{SPECTRUM_DIR}/{r['id']}.png"
@@ -1149,15 +1325,26 @@ def active_jobs():
         extra = f" · {len(st.get('pulsars', []))} pulsar(s)" if r['kind'] == 'presto' else ''
         if r['kind'] == 'voltage': continue      # its extractor/rawspec processes are reported above with real progress
         act.append(dict(job=presto_queue.KIND_LABEL[r['kind']] + ' (explorer queue)', target=r['scan'], progress=float(pct[-1]) / 100 if pct else None,
-                        text=f"{r['step']}" + (f' · {pct[-1]}% of this step' if pct else '') + extra, elapsed='', elapsed_s=0, started=r['started']))
+                        text=f"{r['user']} · {r['step']}" + (f" · tmux attach -t {r['tmux']}" if r.get('tmux') else '') + (f' · {pct[-1]}% of this step' if pct else '') + extra, elapsed='', elapsed_s=0, started=r['started']))
     for q in presto_queue.all_jobs():
         if q['state'] == 'queued' and q['kind'] == 'voltage' and q.get('step', '').startswith('waiting'):
             act.append(dict(job='Filterbank generation from voltages (explorer queue)', target=f"{q['night_date']}/{q['dir']}", progress=None,
                             text=q['step'], elapsed='', elapsed_s=0, started=q['created']))
+    for r in presto_queue.summary()['running']:                # which GPU each queued voltage job was given
+        if r['kind'] == 'voltage':
+            add = (f" · GPU {r['gpu']}" if r.get('gpu') is not None else '') + f" · {r['user']}" + (f" · tmux attach -t {r['tmux']}" if r.get('tmux') else '')
+            for a in act:
+                if a['target'].startswith(r['scan'] + '/') or a['target'] == r['scan']: a['text'] = (a.get('text') or '') + add
+    nq = sum(1 for q in presto_queue.all_jobs() if q['state'] == 'queued' and q['kind'] == 'voltage')
+    if nq > 1:
+        act.append(dict(job='Filterbank generation from voltages (explorer queue)', target=f'{nq} scans queued', progress=None,
+                        text=f'{voltage_slots()} at a time (one per GPU: {", ".join(str(g[0]) for g in voltage_gpus()) or "none found"})',
+                        elapsed='', elapsed_s=0, started=''))
     return act
 
 
-LOG_ROOTS = [f'{ROOT}/logs/filgen', f'{ROOT}/logs/plots', os.path.join(STATE_DIR, 'jobs', 'logs'), f'{ROOT}/bandpass-bug']
+LOG_ROOTS = [f'{ROOT}/logs/filgen', f'{ROOT}/logs/plots', os.path.join(STATE_DIR, 'jobs', 'logs'), f'{ROOT}/bandpass-bug',
+             os.path.join(STATE_DIR, 'jobs', 'runners')]      # jobs run by a user's runner.py log to runners/<user>/logs/
 
 
 def _ts(txt):
@@ -1176,7 +1363,7 @@ def history():
     for j in presto_queue.all_jobs():
         det = (f"{len(j['pulsars'])} pulsar(s): " + ', '.join(p['psrj'] for p in j['pulsars'])[:200]) if j['kind'] == 'presto' else j.get('detail', '')
         H.append(dict(type=presto_queue.KIND_LABEL[j['kind']] + ' (explorer)', target=f"{j['night_date']}/{j['dir']}", started=j.get('started') or j['created'],
-                      finished=j.get('finished') or '', result=j['state'], detail=det + (f" · last step: {j['step']}" if j.get('step') else ''), log=j['log']))
+                      finished=j.get('finished') or '', result=j['state'], detail=f"by {j.get('user') or presto_queue.ME} · " + det + (f" · last step: {j['step']}" if j.get('step') else ''), log=j['log']))
     # 2. filterbank generation: exit codes from the batch/queue logs written by the Claude session
     exits = {}
     for f in glob.glob(f'{ROOT}/logs/filgen/claude_*.out'):
@@ -1308,12 +1495,24 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
-        if u.path not in ('/api/peer-cache', '/api/presto', '/api/run'): return self.err(404, 'not found')
+        if u.path not in ('/api/peer-cache', '/api/presto', '/api/run', '/api/run/batch'): return self.err(404, 'not found')
         o = self.headers.get('Origin', '')
         if o and not ORIGIN_OK.match(o): return self.err(403, 'origin not allowed')
         if 'application/json' not in self.headers.get('Content-Type', ''): return self.err(415, 'json only')
         n = int(self.headers.get('Content-Length', 0))
         if n <= 0 or n > 60 * 2**20: return self.err(413, 'bad size')
+        who = requester(self)
+        if u.path in ('/api/presto', '/api/run', '/api/run/batch') and not who:
+            return self.err(403, 'cannot tell which user sent this (not through an SSH tunnel on this machine?)')
+        if u.path == '/api/run/batch':
+            try:
+                req = json.loads(self.rfile.read(n))
+                if req.get('kind') != 'voltage': return self.err(400, 'batch queueing is for kind voltage only')
+                return self.send(200, json.dumps(voltage_batch(bool(req.get('dry', True)), who)).encode())
+            except ValueError as e:
+                return self.err(400, str(e))
+            except Exception as e:
+                return self.err(500, f'{type(e).__name__}: {e}')
         if u.path == '/api/run':
             try:
                 req = json.loads(self.rfile.read(n))
@@ -1321,20 +1520,21 @@ class H(BaseHTTPRequestHandler):
                 if kind not in ('voltage', 'transientx', 'spandak') + SETI_KINDS: return self.err(400, 'unknown kind')
                 r = find_row(req['night_date'], req['dir'])
                 if r is None: return self.err(404, 'scan not found')
+                if r.get('project'): return self.err(400, 'other-project files are listed only; no runs from the explorer')
                 if kind in ('transientx', 'spandak') + SETI_KINDS:
                     with _submit_lock:
                         if kind in SETI_KINDS: spec = seti_spec(kind, r, req.get('params', {}))
                         else: spec = (tx_spec if kind == 'transientx' else spk_spec)(r, req.get('params', {}))
-                        job = presto_queue.submit(spec)
-                    return self.send(200, json.dumps(presto_queue.status(spec['key']) or job).encode())
+                        job = presto_queue.submit(dict(spec, user=who))
+                    return self.send(200, json.dumps(dict(presto_queue.status(spec['key']) or job, runner_note=runner_note(who))).encode())
                 key = presto_queue.make_key(kind, r['night_date'], r['dir'])
                 st = presto_queue.status(key)
                 if st and st['state'] in ('queued', 'running', 'done'):
                     return self.send(200, json.dumps(dict(st, note='already ' + st['state'])).encode())
                 with _submit_lock:
                     spec = voltage_spec(r)
-                    presto_queue.submit(spec)
-                return self.send(200, json.dumps(presto_queue.status(key)).encode())
+                    presto_queue.submit(dict(spec, user=who))
+                return self.send(200, json.dumps(dict(presto_queue.status(key), runner_note=runner_note(who))).encode())
             except ValueError as e:
                 return self.err(400, str(e))
             except Exception as e:
@@ -1345,14 +1545,15 @@ class H(BaseHTTPRequestHandler):
                 req = json.loads(self.rfile.read(n))
                 r = find_row(req['night_date'], req['dir'])
                 if r is None: return self.err(404, 'scan not found')
+                if r.get('project'): return self.err(400, 'other-project files are listed only; no runs from the explorer')
                 key = f"{r['night_date']}|{r['dir']}"
                 st = presto_queue.status(key)
                 if st and st['state'] in ('queued', 'running', 'done'):
                     return self.send(200, json.dumps(dict(st, note='already ' + st['state'])).encode())
                 spec = presto_spec(r)
-                spec['ncpus'] = CFG.get('presto_ncpus', 8)
+                spec['ncpus'] = CFG.get('presto_ncpus', 8); spec['user'] = who
                 job = presto_queue.submit(spec)
-                return self.send(200, json.dumps(presto_queue.status(key) or job).encode())
+                return self.send(200, json.dumps(dict(presto_queue.status(key) or job, runner_note=runner_note(who))).encode())
             except ValueError as e:
                 return self.err(400, str(e))
             except Exception as e:
@@ -1386,6 +1587,11 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, STATE['payload']['body'])
             if u.path == '/api/jobs':
                 return self.send(200, json.dumps(jobs()).encode())
+            if u.path == '/api/me':
+                who = requester(self)
+                ok, why = presto_queue.runner_state(who) if who and who != presto_queue.ME else (True, 'jobs run by the server itself')
+                return self.send(200, json.dumps({'station': CFG['station'], 'user': who, 'server_user': presto_queue.ME,
+                                                  'runner_ok': ok, 'runner': why, 'start': os.path.join(HERE, 'runner.sh')}).encode())
             if u.path == '/api/system':
                 return self.send(200, json.dumps(system_status()).encode())
             if u.path == '/api/peer-cache':
@@ -1554,7 +1760,7 @@ if __name__ == '__main__':
     if CFG.get('presto_enabled'):
         threading.Thread(target=presto_queue.worker, args=('presto', CFG.get('presto_ncpus', 8)), daemon=True).start()
     if CFG.get('voltage_enabled'):
-        threading.Thread(target=presto_queue.worker, args=('voltage', 0, voltage_gate), daemon=True).start()
+        threading.Thread(target=presto_queue.worker, args=('voltage', 0, voltage_gate, voltage_slots, voltage_assign), daemon=True).start()
     for k in SETI_KINDS:
         if seti_enabled(k)[0]:
             threading.Thread(target=presto_queue.worker, args=(k, 0), daemon=True).start()

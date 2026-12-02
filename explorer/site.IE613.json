@@ -35,6 +35,7 @@
   ],
   "field_radius_deg": 3.0,
   "beam_fwhm_deg": 2.59,
+  "project_fil_roots": [{"root": "/datax2/projects", "exclude": ["LOFTS"], "tags": {"dual-site-seti": "2023_paper"}}],
   "voltage_enabled": true,
   "voltage_min_free_tb": 2.5,
   "turboseti_enabled": true,

@@ -276,8 +276,68 @@ def build(cfg):
             'bandpass_bug': bb, 'diced': diced, 'ra_deg': '' if ra is None else f'{ra:.4f}', 'dec_deg': '' if dec is None else f'{dec:.4f}',
             'flags': ';'.join(flags), 'voltage_files': vfiles, 'voltage_header': vhdr, 'fil_files': fil_files, 'fil_dir': d if os.path.isdir(d) else '',
         })
+    prow, pwarn = project_rows(cfg, hdr)
+    rows += prow; warnings += pwarn
     return {'station': station, 'generated_utc': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
             'scan_seconds': round(time.time() - t0, 1), 'warnings': warnings[:50], 'n_warnings': len(warnings), 'rows': rows}
+
+
+PROJRE = re.compile(r'^(?P<t>.+?)\.(?P<f>rawspec|bary|topo)\.(?P<p>\d{4})(?P<s>[^.]*)\.fil$')
+DATERE = re.compile(r'(?<!\d)(20\d\d-\d\d-\d\d)(?!\d)')
+
+
+def project_rows(cfg, hdr):
+    """Filterbanks of other projects, listed but not processed by the explorer. Site key project_fil_roots:
+    [{"root": dir, "exclude": [subdirs], "tags": {subdir: tag}}]. Every *.fil under each non-excluded subdir of root
+    (symlinks not followed) becomes part of one row per (directory, target): target and product from
+    <target>.<rawspec|bary|topo>.<NNNN>[suffix].fil, otherwise the whole file name is the target. kind = the tag of
+    the subdir, or the subdir name; night_date = the first YYYY-MM-DD in the path, else the header start date."""
+    rows, warnings = [], []
+    for spec in cfg.get('project_fil_roots', []):
+        root = spec['root']; excl = set(spec.get('exclude', [])); tags = spec.get('tags', {})
+        if not os.path.isdir(root): continue
+        groups = C.defaultdict(list)
+        for proj in sorted(os.listdir(root)):
+            top = os.path.join(root, proj)
+            if proj in excl or proj.startswith('.') or not os.path.isdir(top): continue
+            for dp, dns, fns in os.walk(top, onerror=lambda e: None):
+                dns.sort()
+                for f in sorted(fns):
+                    if not f.endswith('.fil'): continue
+                    m = PROJRE.match(f)
+                    if m: t, pr, var = m.group('t'), m.group('p'), (m.group('s').strip('_') or ('original' if m.group('f') == 'rawspec' else m.group('f')))
+                    else: t, pr, var = f[:-4], '', 'other'
+                    groups[(proj, dp, t)].append((os.path.join(dp, f), pr, var))
+        for (proj, dp, t), files in sorted(groups.items()):
+            flags, fil_files, tobs, h0 = [], [], None, None
+            for p, pr, var in files:
+                try: size = os.path.getsize(p)
+                except OSError: continue
+                fil_files.append({'path': p, 'size': size, 'product': pr, 'variant': var})
+                if size == 0: flags.append(f'empty_file:{os.path.basename(p)}'); continue
+                try:
+                    h = hdr(p)
+                    ns = (size - h['hdrlen']) // (h['nchans'] * h['nifs'] * h['nbits'] // 8)
+                    tobs = max(tobs or 0.0, ns * h['tsamp'])
+                    if h0 is None or pr == '0001': h0 = h
+                except Exception as e:
+                    flags.append(f'header_unreadable:{os.path.basename(p)}'); warnings.append(f'project header {p}: {e}')
+            md = DATERE.search(os.path.relpath(dp, root))
+            night = md.group(1) if md else (iso_from_mjd(h0['tstart'])[:10] if h0 else '')
+            if not md: flags.append('date_from_header' if h0 else 'no_date')
+            ra = sexa(h0['src_raj'], True) if h0 else None; dec = sexa(h0['src_dej'], False) if h0 else None
+            prods = sorted({f['product'] for f in fil_files})
+            rows.append({
+                'station': cfg['station'], 'night_date': night, 'id': t, 'dir': os.path.relpath(dp, root) + '/' + t,
+                'kind': tags.get(proj, proj), 'project': proj, 'utc_start': iso_from_mjd(h0['tstart']) if h0 else '',
+                'status': 'processed', 'n_real_voltage_files': 0, 'lanes_present': '',
+                'fil_products': ';'.join(str(int(p)) if p else 'fil' for p in prods),
+                'fil_tobs_s': '' if tobs is None else f'{tobs:.1f}',
+                'fch1_mhz': f"{h0['fch1']:.5f}" if h0 else '', 'fres_khz': f"{h0['foff'] * 1e3:.5f}" if h0 else '',
+                'bandpass_bug': 'NA', 'diced': 'na', 'ra_deg': '' if ra is None else f'{ra:.4f}', 'dec_deg': '' if dec is None else f'{dec:.4f}',
+                'flags': ';'.join(['other_project'] + flags), 'voltage_files': [], 'voltage_header': '', 'fil_files': fil_files, 'fil_dir': dp,
+            })
+    return rows, warnings
 
 
 if __name__ == '__main__':
